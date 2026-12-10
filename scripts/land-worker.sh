@@ -38,20 +38,13 @@ log() {
 }
 
 play_sound() {
-  local sound="$1"
+  local name="$1"
+  local sound="/System/Library/Sounds/${name}.aiff"
   if [[ "$(uname -s)" == "Darwin" && -f "$sound" ]]; then
     afplay "$sound" >/dev/null 2>&1 &
   else
     printf '\a'
   fi
-}
-
-notify_mac() {
-  local _title="$1"
-  local _body="$2"
-  local _url="${3:-}"
-  local sound="${4:-Glass}"
-  play_sound "/System/Library/Sounds/${sound}.aiff"
 }
 
 emit_osc7501() {
@@ -341,7 +334,7 @@ process_job() {
     write_result "$FAILED_DIR" "$job_id" "$rc" "blocked" "" "" "$LAST_ERROR" "$active_file"
     mv "$active_file" "$FAILED_DIR/$job_name"
     update_rex_land_label "land-FAILED" "error" "Land blocked: $LAST_ERROR"
-    notify_mac "Land blocked (exit $rc)" "$LAST_ERROR" "file://$CURRENT_JOB_LOG" "Basso" "pi-land-$job_id"
+    play_sound "Basso"
     return "$rc"
   fi
 
@@ -366,7 +359,7 @@ process_job() {
       write_result "$FAILED_DIR" "$job_id" 10 "conflict" "" "" "$LAST_ERROR" "$active_file"
       mv "$active_file" "$FAILED_DIR/$job_name"
       update_rex_land_label "land-FAILED" "error" "Cherry-pick conflict: $subj"
-      notify_mac "Land conflict (exit 10)" "$subj" "file://$CURRENT_JOB_LOG" "Basso" "pi-land-$job_id"
+      play_sound "Basso"
       return 10
     fi
   done
@@ -381,7 +374,7 @@ process_job() {
     write_result "$FAILED_DIR" "$job_id" 30 "push_failed" "$new_sha" "" "$LAST_ERROR" "$active_file"
     mv "$active_file" "$FAILED_DIR/$job_name"
     update_rex_land_label "land-FAILED" "error" "Push failed: ${new_sha:0:9}"
-    notify_mac "Land push failed (exit 30)" "${new_sha:0:9}" "file://$CURRENT_JOB_LOG" "Basso" "pi-land-$job_id"
+    play_sound "Basso"
     return 30
   fi
 
@@ -397,7 +390,7 @@ process_job() {
     write_result "$FAILED_DIR" "$job_id" "$rc" "deploy_failed" "$new_sha" "" "$LAST_ERROR" "$active_file"
     mv "$active_file" "$FAILED_DIR/$job_name"
     update_rex_land_label "land-FAILED" "error" "Deploy failed: ${first_subj:-${new_sha:0:9}}"
-    notify_mac "Deploy failed (exit $rc)" "${first_subj:-${new_sha:0:9}}" "${LAST_RUN_URL:-file://$CURRENT_JOB_LOG}" "Basso" "pi-land-$job_id"
+    play_sound "Basso"
     return "$rc"
   fi
 
@@ -410,7 +403,7 @@ process_job() {
   write_result "$DONE_DIR" "$job_id" 0 "live" "$new_sha" "$DEPLOYED_SHA" "Landed and verified live" "$active_file"
   mv "$active_file" "$DONE_DIR/$job_name"
   update_rex_land_label "land" "done" "Live (${DEPLOYED_SHA:0:9}): ${first_subj:-${DEPLOYED_SHA:0:9}}"
-  notify_mac "Landed & Live (${DEPLOYED_SHA:0:9})" "${first_subj:-${DEPLOYED_SHA:0:9}}" "${LAST_RUN_URL:-https://radius.earendil.com/}" "Glass" "pi-land-$job_id"
+  play_sound "Glass"
   log "=== Job $job_id complete (exit 0) ==="
   return 0
 }

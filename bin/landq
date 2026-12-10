@@ -12,7 +12,7 @@ set -euo pipefail
 #   landq front <id|sha>     Move a pending job to the front of the queue
 #   landq resume             Start the daemon to drain a paused pending queue
 #   landq retry [id|sha]     Re-enqueue a failed job (default: latest) and start daemon
-#   landq ack                Acknowledge latest failure (clears menu bar & Rex label)
+#   landq ack                Acknowledge latest failure (clears Rex label & status)
 #   landq session            Create or ensure the persistent Rex "land" monitor session
 #
 # Exit codes for `wait`:

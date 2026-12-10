@@ -8,7 +8,6 @@ Deterministic, FIFO-queued landing pipeline for Pi's `/land` workflow.
 - `bin/unlanded` — Lists unlanded commits across `main` and linked git worktrees using patch-id matching (`git cherry`).
 - `extension/land.ts` — Pi `/land` extension with fast-LLM commit suggestion (`radius/deepseek-v4.1-flash`) and interactive multi-select.
 - `scripts/land-worker.sh` — Background FIFO queue worker that cherry-picks into a temporary detached worktree, pushes to `origin/main`, watches `.github/workflows/deploy.yml`, and optionally verifies live deployment.
-- `swiftbar/landq.3s.sh` — macOS SwiftBar menu bar plugin for live queue status, resuming paused queues, and acknowledging failures.
 
 ## Install
 
@@ -16,7 +15,7 @@ Deterministic, FIFO-queued landing pipeline for Pi's `/land` workflow.
 ./install.sh
 ```
 
-This symlinks each component into `~/.local/bin`, `~/.pi/agent`, and `~/.config/swiftbar`.
+This symlinks each component into `~/.local/bin` and `~/.pi/agent`.
 
 ## Usage
 
@@ -29,7 +28,7 @@ landq rm <id|sha|--all>  # remove pending job(s)
 landq front <id|sha>     # move a pending job to the front of the queue
 landq resume             # start daemon to drain a paused pending queue
 landq retry [id|sha]     # re-enqueue a failed job and start daemon
-landq ack                # acknowledge latest failure (clears menu bar & Rex label)
+landq ack                # acknowledge latest failure (clears Rex label & status)
 landq session            # create/ensure persistent Rex "land" monitor session
 ```
 
