@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Show unlanded commits across main and all linked worktrees of the current repo.
+# Uses `git cherry origin/main HEAD` (patch-id matching) so cherry-picked /land commits are excluded.
+#
+# Usage:
+#   unlanded           Show active/recent worktrees (tip within 30 days & <=50 commits ahead)
+#   unlanded --all     Include older/stale worktrees too
+
+SHOW_ALL=0
+if [[ "${1:-}" == "--all" || "${1:-}" == "-a" ]]; then
+  SHOW_ALL=1
+fi
+
+MAIN_ROOT="$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0, 10); exit}')"
+if [[ -z "$MAIN_ROOT" ]]; then
+  echo "Not inside a git repository." >&2
+  exit 1
+fi
+
+NOW="$(date +%s)"
+STALE_CUTOFF="$((NOW - 30 * 86400))"
+stale_count=0
+shown=0
+
+while IFS= read -r wt_path; do
+  [[ -z "$wt_path" || ! -d "$wt_path" ]] && continue
+  branch="$(git -C "$wt_path" rev-parse --abbrev-ref HEAD 2>/dev/null || echo detached)"
+  dirty_count="$(git -C "$wt_path" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+  unlanded_shas="$(git -C "$wt_path" cherry origin/main HEAD 2>/dev/null | awk '/^\+ /{print $2}')"
+  count=0
+  if [[ -n "$unlanded_shas" ]]; then
+    count="$(printf '%s\n' "$unlanded_shas" | wc -l | tr -d ' ')"
+  fi
+
+  if [[ "$count" -eq 0 && "$dirty_count" -eq 0 ]]; then
+    continue
+  fi
+
+  tip_ts="$(git -C "$wt_path" show -s --format=%ct HEAD 2>/dev/null || echo 0)"
+  if [[ "$SHOW_ALL" -eq 0 && "$wt_path" != "$MAIN_ROOT" && ( "$count" -gt 50 || "$tip_ts" -lt "$STALE_CUTOFF" ) ]]; then
+    stale_count="$((stale_count + 1))"
+    continue
+  fi
+
+  shown="$((shown + 1))"
+  dirty_tag=""
+  if [[ "$dirty_count" -gt 0 ]]; then
+    dirty_tag=", ${dirty_count} dirty"
+  fi
+  short_path="${wt_path/#$HOME/~}"
+  printf '%s (%s%s)\n' "$branch" "$short_path" "$dirty_tag"
+
+  if [[ "$count" -gt 0 ]]; then
+    printf '%s\n' "$unlanded_shas" | head -n 10 | while IFS= read -r sha; do
+      [[ -z "$sha" ]] && continue
+      git -C "$wt_path" show -s --format='  + %h %s' "$sha"
+    done
+    if [[ "$count" -gt 10 ]]; then
+      printf '  … +%d more commit(s)\n' "$((count - 10))"
+    fi
+  fi
+done < <(git -C "$MAIN_ROOT" worktree list --porcelain | awk '/^worktree /{print substr($0, 10)}')
+
+if [[ "$shown" -eq 0 ]]; then
+  echo "No recent unlanded commits across worktrees."
+fi
+if [[ "$stale_count" -gt 0 ]]; then
+  echo ""
+  echo "(${stale_count} older/stale worktree(s) hidden — run \`unlanded --all\` to include them)"
+fi

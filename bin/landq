@@ -1,0 +1,370 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# landq - Unix-style CLI for pi's /land daemon queue.
+#
+# Usage:
+#   landq                    Show daemon status, active/pending queue, and recent jobs
+#   landq ls                 List active/pending jobs (TSV when piped)
+#   landq log [-f] [id|sha]  Show or follow daemon log (or a specific job's log)
+#   landq wait [id|sha]      Wait for a job (default: latest) and exit with its exit code
+#   landq rm <id|sha|--all>  Remove pending job(s) from the queue
+#   landq front <id|sha>     Move a pending job to the front of the queue
+#   landq resume             Start the daemon to drain a paused pending queue
+#   landq retry [id|sha]     Re-enqueue a failed job (default: latest) and start daemon
+#   landq ack                Acknowledge latest failure (clears menu bar & Rex label)
+#   landq session            Create or ensure the persistent Rex "land" monitor session
+#
+# Exit codes for `wait`:
+#   0  live    10 conflict    20 blocked    30 push_failed    40 deploy_failed    50 run_timeout
+
+AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+WORKER_SCRIPT="$AGENT_DIR/scripts/land-worker.sh"
+
+usage() {
+  sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+resolve_queue_dir() {
+  local repo_root main_root hash base dir
+  repo_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  if [[ -z "$repo_root" ]]; then
+    echo "landq: not inside a git repository" >&2
+    exit 2
+  fi
+  main_root="$(git worktree list --porcelain | awk '/^worktree /{print substr($0, 10); exit}')"
+  hash="$(printf '%s' "${main_root:-$repo_root}" | shasum -a 1 | awk '{print substr($1, 1, 12)}')"
+  base="$(basename "${main_root:-$repo_root}" | sed 's/[^a-zA-Z0-9._-]/_/g')"
+  dir="$AGENT_DIR/land-queue/${base}-${hash}"
+  echo "$dir"
+}
+
+daemon_pid() {
+  local qdir="$1"
+  local pid=""
+  if [[ -f "$qdir/worker.lock/pid" ]]; then
+    pid="$(cat "$qdir/worker.lock/pid" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      echo "$pid"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+find_result_file() {
+  local qdir="$1"
+  local target="${2:---latest}"
+  if [[ "$target" == "--latest" ]]; then
+    find "$qdir/done" "$qdir/failed" -maxdepth 1 -name '*.result.json' -print0 2>/dev/null \
+      | xargs -0 -I{} sh -c 'printf "%s\t%s\n" "$(basename "$1")" "$1"' _ {} \
+      | sort | tail -n 1 | cut -f2 || true
+    return
+  fi
+  for dir in "$qdir/done" "$qdir/failed"; do
+    if [[ -f "$dir/$target.result.json" ]]; then
+      echo "$dir/$target.result.json"
+      return
+    fi
+  done
+  local f
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    if jq -e --arg t "$target" '(.id | contains($t)) or (.pushedSha // "" | startswith($t)) or (.deployedSha // "" | startswith($t)) or ((.shas // []) | any(startswith($t)))' "$f" >/dev/null 2>&1; then
+      echo "$f"
+      return
+    fi
+  done < <(find "$qdir/done" "$qdir/failed" -maxdepth 1 -name '*.result.json' -print0 2>/dev/null \
+    | xargs -0 -I{} sh -c 'printf "%s\t%s\n" "$(basename "$1")" "$1"' _ {} \
+    | sort -r | cut -f2)
+}
+
+is_in_flight() {
+  local qdir="$1"
+  local target="${2:---latest}"
+  local f
+  for f in $(find "$qdir/pending" "$qdir/active" -maxdepth 1 -name '*.job' 2>/dev/null); do
+    if [[ "$target" == "--latest" || "$(basename "$f" .job)" == *"$target"* ]]; then
+      return 0
+    fi
+    if jq -e --arg t "$target" '(.shas // []) | any(startswith($t))' "$f" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+cmd_status() {
+  local qdir="$1"
+  local pid=""
+  pid="$(daemon_pid "$qdir" || true)"
+  local pending_count
+  pending_count="$(find "$qdir/pending" -maxdepth 1 -name '*.job' 2>/dev/null | wc -l | tr -d ' ')"
+
+  {
+    if [[ -n "$pid" ]]; then
+      printf 'daemon\trunning\tpid=%s\t\n' "$pid"
+    elif [[ "$pending_count" -gt 0 ]]; then
+      printf 'daemon\tpaused\tpending=%s\trun `landq resume` or `/land fix`\n' "$pending_count"
+    else
+      printf 'daemon\tidle\t-\t\n'
+    fi
+
+    local f
+    for bucket in pending active; do
+      while IFS= read -r f; do
+        [[ -z "$f" ]] && continue
+        jq -r --arg b "$bucket" '[$b, (.id | split("-") | last), (.shas[0][0:9]), ((.subjects[0] // "") | sub("^[0-9a-f]{7,40} "; ""))] | @tsv' "$f"
+      done < <(find "$qdir/$bucket" -maxdepth 1 -name '*.job' 2>/dev/null | sort -r)
+    done
+
+    while IFS= read -r f; do
+      [[ -z "$f" ]] && continue
+      jq -r '[
+        .status,
+        ("exit=" + (.exitCode | tostring)),
+        (if (.deployedSha // "") != "" then .deployedSha[0:9]
+         elif (.pushedSha // "") != "" then .pushedSha[0:9]
+         elif ((.shas // []) | length) > 0 then .shas[0][0:9]
+         else "-" end),
+        ((.subjects[0] // .id) | sub("^[0-9a-f]{7,40} "; ""))
+      ] | @tsv' "$f"
+    done < <(find "$qdir/done" "$qdir/failed" -maxdepth 1 -name '*.result.json' -print0 2>/dev/null \
+      | xargs -0 -I{} sh -c 'printf "%s\t%s\n" "$(basename "$1")" "$1"' _ {} \
+      | sort -r | head -n 5 | cut -f2)
+  } | if [[ -t 1 ]]; then column -t -s $'\t'; else cat; fi
+}
+
+cmd_ls() {
+  local qdir="$1"
+  local f
+  {
+    for bucket in pending active; do
+      while IFS= read -r f; do
+        [[ -z "$f" ]] && continue
+        jq -r --arg b "$bucket" '[$b, (.id | split("-") | last), (.shas[0][0:9]), ((.subjects[0] // "") | sub("^[0-9a-f]{7,40} "; ""))] | @tsv' "$f"
+      done < <(find "$qdir/$bucket" -maxdepth 1 -name '*.job' 2>/dev/null | sort -r)
+    done
+  } | if [[ -t 1 ]]; then column -t -s $'\t'; else cat; fi
+}
+
+cmd_log() {
+  local qdir="$1"
+  shift || true
+  local follow=0
+  local target=""
+  for arg in "$@"; do
+    case "$arg" in
+      -f|--follow) follow=1 ;;
+      *) target="$arg" ;;
+    esac
+  done
+
+  local log_file="$qdir/worker.log"
+  if [[ -n "$target" ]]; then
+    if [[ -f "$qdir/logs/$target.log" ]]; then
+      log_file="$qdir/logs/$target.log"
+    else
+      local res
+      res="$(find_result_file "$qdir" "$target")"
+      if [[ -n "$res" ]]; then
+        log_file="$(jq -r '.logFile // empty' "$res")"
+      else
+        echo "landq: no log found for '$target'" >&2
+        exit 2
+      fi
+    fi
+  fi
+
+  if [[ ! -f "$log_file" ]]; then
+    echo "landq: no log yet ($log_file)" >&2
+    exit 2
+  fi
+  if [[ "$follow" -eq 1 ]]; then
+    exec tail -n 50 -f "$log_file"
+  else
+    tail -n 40 "$log_file"
+  fi
+}
+
+cmd_wait() {
+  local qdir="$1"
+  local target="${2:---latest}"
+  while true; do
+    local res_file
+    res_file="$(find_result_file "$qdir" "$target")"
+    if [[ -n "$res_file" ]]; then
+      if [[ "$target" != "--latest" ]] || ! is_in_flight "$qdir" "--latest"; then
+        local code status sha msg
+        code="$(jq -r '.exitCode // 1' "$res_file")"
+        status="$(jq -r '.status // "unknown"' "$res_file")"
+        sha="$(jq -r '(.deployedSha // .pushedSha // "")[0:9]' "$res_file")"
+        msg="$(jq -r '.message // ""' "$res_file")"
+        printf '%s\texit=%s\t%s\t%s\n' "$status" "$code" "${sha:-"-"}" "$msg"
+        exit "$code"
+      fi
+    fi
+    if ! is_in_flight "$qdir" "$target"; then
+      echo "landq: no matching job for '$target'" >&2
+      exit 2
+    fi
+    sleep 2
+  done
+}
+
+cmd_rm() {
+  local qdir="$1"
+  local target="${2:-}"
+  if [[ -z "$target" ]]; then
+    echo "usage: landq rm <id|sha|--all>" >&2
+    exit 2
+  fi
+  local removed=0 f
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    local id
+    id="$(basename "$f" .job)"
+    if [[ "$target" == "--all" || "$id" == *"$target"* ]] || jq -e --arg t "$target" '(.shas // []) | any(startswith($t))' "$f" >/dev/null 2>&1; then
+      rm -f "$f"
+      printf 'removed\t%s\n' "$id"
+      removed=$((removed + 1))
+    fi
+  done < <(find "$qdir/pending" -maxdepth 1 -name '*.job' 2>/dev/null | sort)
+  if [[ "$removed" -eq 0 ]]; then
+    echo "landq: no pending job matched '$target'" >&2
+    exit 1
+  fi
+}
+
+cmd_retry() {
+  local qdir="$1"
+  local target="${2:---latest}"
+  local job_file=""
+  if [[ "$target" == "--latest" ]]; then
+    job_file="$(find "$qdir/failed" -maxdepth 1 -name '*.job' 2>/dev/null | sort | tail -n 1 || true)"
+  else
+    local f
+    for f in $(find "$qdir/failed" -maxdepth 1 -name '*.job' 2>/dev/null | sort -r); do
+      if [[ "$(basename "$f" .job)" == *"$target"* ]] || jq -e --arg t "$target" '(.shas // []) | any(startswith($t))' "$f" >/dev/null 2>&1; then
+        job_file="$f"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$job_file" ]]; then
+    echo "landq: no failed job matched '$target'" >&2
+    exit 1
+  fi
+  local new_id
+  new_id="$(date +%s)000-$(openssl rand -hex 3)"
+  mkdir -p "$qdir/pending"
+  jq --arg id "$new_id" --arg now "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '.id = $id | .createdAt = $now' "$job_file" > "$qdir/pending/$new_id.job"
+  local repo
+  repo="$(jq -r '.repo' "$job_file")"
+  nohup "$WORKER_SCRIPT" "$qdir" >> "$qdir/worker.log" 2>&1 </dev/null &
+  printf 'requeued\t%s\t%s\n' "$new_id" "$(jq -r '.subjects | join(" ; ")' "$job_file")"
+}
+
+cmd_front() {
+  local qdir="$1"
+  local target="${2:-}"
+  if [[ -z "$target" ]]; then
+    echo "usage: landq front <id|sha>" >&2
+    exit 2
+  fi
+  local f found=""
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    local id
+    id="$(basename "$f" .job)"
+    if [[ "$id" == *"$target"* ]] || jq -e --arg t "$target" '(.shas // []) | any(startswith($t))' "$f" >/dev/null 2>&1; then
+      found="$f"
+      break
+    fi
+  done < <(find "$qdir/pending" -maxdepth 1 -name '*.job' 2>/dev/null | sort)
+  if [[ -z "$found" ]]; then
+    echo "landq: no pending job matched '$target'" >&2
+    exit 1
+  fi
+  local suffix new_id
+  suffix="$(basename "$found" .job | awk -F- '{print $NF}')"
+  new_id="0000000000000-$(date +%s)000-${suffix}"
+  jq --arg id "$new_id" '.id = $id' "$found" > "$qdir/pending/$new_id.job"
+  rm -f "$found"
+  printf 'prioritized\t%s\t%s\n' "$suffix" "$(jq -r '.subjects | join(" ; ")' "$qdir/pending/$new_id.job")"
+}
+
+cmd_resume() {
+  local qdir="$1"
+  local pending_count
+  pending_count="$(find "$qdir/pending" -maxdepth 1 -name '*.job' 2>/dev/null | wc -l | tr -d ' ')"
+  if [[ "$pending_count" -eq 0 ]]; then
+    echo "landq: no pending jobs to resume"
+    return 0
+  fi
+  mkdir -p "$qdir"
+  nohup "$WORKER_SCRIPT" "$qdir" >> "$qdir/worker.log" 2>&1 </dev/null &
+  printf 'resumed\tpending=%s\tpid=%s\n' "$pending_count" "$!"
+}
+
+cmd_ack() {
+  local qdir="$1"
+  date +%s > "$qdir/acked_at"
+  if [[ -f "$qdir/worker.log" ]]; then
+    printf '\033]7501;state=clear\033\\\n' >> "$qdir/worker.log"
+  fi
+  if command -v rex >/dev/null 2>&1; then
+    local sid
+    sid="$(rex ls --json 2>/dev/null | jq -r '.sessions[] | select(.label == "land-FAILED") | .session_id' | head -n 1 || true)"
+    if [[ -n "$sid" ]]; then
+      rex session rename "$sid" "land" >/dev/null 2>&1 || true
+    fi
+  fi
+  echo "acked"
+}
+
+cmd_session() {
+  local repo_root
+  repo_root="$(git worktree list --porcelain | awk '/^worktree /{print substr($0, 10); exit}')"
+  local existing
+  existing="$(rex ls --json 2>/dev/null | jq -r '.sessions[] | select(.label == "land" or .label == "land-running" or .label == "land-FAILED") | .session_id' | head -n 1 || true)"
+  if [[ -n "$existing" ]]; then
+    echo "Rex land session already exists: $existing"
+    return 0
+  fi
+  local out sid blk
+  out="$(rex new land -c "$repo_root" -- sh -c 'while true; do clear; landq; sleep 2; done')"
+  sid="$(rex ls --json 2>/dev/null | jq -r '.sessions[] | select(.label == "land") | .session_id' | head -n 1 || true)"
+  if [[ -n "$sid" ]]; then
+    blk="$(rex session inspect "$sid" --json 2>/dev/null | jq -r '.windows[0].focused_block_id // empty' || true)"
+    if [[ -n "$blk" ]]; then
+      rex split -s "$sid" -b "$blk" --split=below --ratio 60 --focus=false -c "$repo_root" -- landq log -f >/dev/null 2>&1 || true
+    fi
+    echo "Created persistent Rex session: land ($sid)"
+  else
+    echo "$out"
+  fi
+}
+
+SUB="${1:-status}"
+case "$SUB" in
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+esac
+
+QDIR="$(resolve_queue_dir)"
+case "$SUB" in
+  status) cmd_status "$QDIR" ;;
+  ls)     cmd_ls "$QDIR" ;;
+  log|logs) shift || true; cmd_log "$QDIR" "$@" ;;
+  wait)   cmd_wait "$QDIR" "${2:---latest}" ;;
+  rm)      cmd_rm "$QDIR" "${2:-}" ;;
+  front)   cmd_front "$QDIR" "${2:-}" ;;
+  resume)  cmd_resume "$QDIR" ;;
+  retry)   cmd_retry "$QDIR" "${2:---latest}" ;;
+  ack)     cmd_ack "$QDIR" ;;
+  session) cmd_session ;;
+  *)       cmd_wait "$QDIR" "$SUB" ;;
+esac
