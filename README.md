@@ -108,7 +108,7 @@ landq session            # create/ensure persistent Rex "land" monitor session
 
 ## Using with Rex
 
-If you live in [Rex](https://www.superlogical.com/rex)'s **Activity View**, macOS Notification Center banners are easy to miss and plain `tail -f` / `\a` bells don't surface a session in Activity View. Instead, `landq` uses Rex's native **Program Status Protocol (`OSC 7501`)**.
+`landq` uses [Rex](https://www.superlogical.com/rex)'s native **Program Status Protocol (`OSC 7501`)** so landing status surfaces in Rex's Activity View.
 
 Run `landq session` once to create a persistent Rex session labeled `land` with two panes:
 
