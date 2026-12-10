@@ -108,25 +108,28 @@ landq session            # create/ensure persistent Rex "land" monitor session
 
 ## Using with Rex
 
-`landq session` sets up a persistent [Rex](https://www.superlogical.com/rex) monitor session labeled `land` with two panes:
+If you live in [Rex](https://www.superlogical.com/rex)'s **Activity View**, macOS Notification Center banners are easy to miss and plain `tail -f` / `\a` bells don't surface a session in Activity View. Instead, `landq` uses Rex's native **Program Status Protocol (`OSC 7501`)**.
+
+Run `landq session` once to create a persistent Rex session labeled `land` with two panes:
 
 - **Top pane:** live `landq` status refreshed every 2s.
 - **Bottom pane (60%):** `landq log -f` tailing `worker.log`.
 
-As jobs run, `land-worker.sh` drives Rex's UI through two mechanisms:
+As jobs run, `land-worker.sh` writes `OSC 7501` sequences directly into `worker.log` (which the bottom pane tails) and updates the session label via `rex session rename`:
 
-1. **OSC 7501 (Program Status Protocol):** the worker writes `OSC 7501` sequences (`working`, `done`, `error`) into `worker.log`. Because the bottom pane tails that file, Rex automatically shows an in-progress spinner in the tab/session picker while a job is landing and raises an attention indicator when it completes or fails.
-2. **Session labels:** the worker renames the `land` session via `rex session rename` between `land`, `land-running`, and `land-FAILED`.
+- **Working:** renames to `land-running` and emits `state=working` (shows Rex's spinner while deploying).
+- **Live:** renames back to `land` and emits `state=done`.
+- **Failed:** renames to `land-FAILED` and emits `state=error`, lighting up natively in Rex's **Activity View** so broken deploys or cherry-pick conflicts don't go unnoticed even if you closed or switched away from the Pi session that ran `/land`.
 
-After a failure, run `landq ack` to emit `OSC 7501` `state=clear` and rename `land-FAILED` back to `land`.
+Run `landq ack` after investigating a failure to emit `OSC 7501` `state=clear` and rename `land-FAILED` back to `land`.
 
 ## macOS tip: copy-on-write worktrees
 
 `landq` pairs well with running parallel branches/agents in linked `git worktree`s:
 
 - All linked worktrees share the same per-repo queue (resolved from the main worktree root), and `land-worker.sh` cherry-picks in its own temporary detached worktree—so landing from one worktree never disturbs any other worktree's branch or dirty files.
-- `unlanded` and `/land` automatically scan `main` and all linked worktrees and deduplicate already-landed commits by `git patch-id`.
-- On macOS (APFS), cloning `node_modules`, build caches, and `.env` into a new worktree with `cp -cR` (copy-on-write) is near-instant and uses negligible extra disk space until files diverge, making per-task worktrees cheap enough to spin up freely.
+- `unlanded` and `/land` automatically scan `main` and all recent linked worktrees (grouped by branch, sorted by commit date, deduplicated by `git patch-id`), giving you a single outbox without stacking unrelated features on local `main`.
+- On macOS (APFS), cloning `node_modules`, `.env`/`.env.local`, and nested package dependencies into a new worktree with `cp -cRP` (APFS copy-on-write via `clonefile(2)`, with `-P` preserving symlinks) takes ~1–2s, uses ~0 extra disk space until files diverge, and keeps each worktree isolated.
 
 ## Install
 
