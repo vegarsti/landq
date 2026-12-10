@@ -37,16 +37,6 @@ log() {
   fi
 }
 
-play_sound() {
-  local name="$1"
-  local sound="/System/Library/Sounds/${name}.aiff"
-  if [[ "$(uname -s)" == "Darwin" && -f "$sound" ]]; then
-    afplay "$sound" >/dev/null 2>&1 &
-  else
-    printf '\a'
-  fi
-}
-
 emit_osc7501() {
   local state="$1"
   local msg="${2:-}"
@@ -334,7 +324,6 @@ process_job() {
     write_result "$FAILED_DIR" "$job_id" "$rc" "blocked" "" "" "$LAST_ERROR" "$active_file"
     mv "$active_file" "$FAILED_DIR/$job_name"
     update_rex_land_label "land-FAILED" "error" "Land blocked: $LAST_ERROR"
-    play_sound "Basso"
     return "$rc"
   fi
 
@@ -359,7 +348,6 @@ process_job() {
       write_result "$FAILED_DIR" "$job_id" 10 "conflict" "" "" "$LAST_ERROR" "$active_file"
       mv "$active_file" "$FAILED_DIR/$job_name"
       update_rex_land_label "land-FAILED" "error" "Cherry-pick conflict: $subj"
-      play_sound "Basso"
       return 10
     fi
   done
@@ -374,7 +362,6 @@ process_job() {
     write_result "$FAILED_DIR" "$job_id" 30 "push_failed" "$new_sha" "" "$LAST_ERROR" "$active_file"
     mv "$active_file" "$FAILED_DIR/$job_name"
     update_rex_land_label "land-FAILED" "error" "Push failed: ${new_sha:0:9}"
-    play_sound "Basso"
     return 30
   fi
 
@@ -390,7 +377,6 @@ process_job() {
     write_result "$FAILED_DIR" "$job_id" "$rc" "deploy_failed" "$new_sha" "" "$LAST_ERROR" "$active_file"
     mv "$active_file" "$FAILED_DIR/$job_name"
     update_rex_land_label "land-FAILED" "error" "Deploy failed: ${first_subj:-${new_sha:0:9}}"
-    play_sound "Basso"
     return "$rc"
   fi
 
@@ -403,7 +389,6 @@ process_job() {
   write_result "$DONE_DIR" "$job_id" 0 "live" "$new_sha" "$DEPLOYED_SHA" "Landed and verified live" "$active_file"
   mv "$active_file" "$DONE_DIR/$job_name"
   update_rex_land_label "land" "done" "Live (${DEPLOYED_SHA:0:9}): ${first_subj:-${DEPLOYED_SHA:0:9}}"
-  play_sound "Glass"
   log "=== Job $job_id complete (exit 0) ==="
   return 0
 }
