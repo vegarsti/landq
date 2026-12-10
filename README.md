@@ -20,8 +20,6 @@ When a job is enqueued, `scripts/land-worker.sh` runs detached in the background
 - **Job-local failures** (e.g. cherry-pick conflict, exit `10`): marks the job failed and continues draining independent queued jobs.
 - **Unhealthy `main` deploy** (`exit 20` or `40`): stops draining and leaves remaining jobs in `pending/` so nothing else piles onto a broken `main`. Land a fix first (`/landfix`) or resume manually (`landq resume`).
 
-**Rex integration:** the worker emits OSC 7501 status updates into `worker.log` and renames a Rex session labeled `land` between `land`, `land-running`, and `land-FAILED`.
-
 ## Queue interface
 
 Producers and tools interact through the queue directory:
@@ -107,6 +105,20 @@ landq session            # create/ensure persistent Rex "land" monitor session
 3. **Enqueue:** Writes a `.job` file into the repo's `pending/` directory:
    - Normal `/land`: appends to `pending/`. If the queue is paused after a deploy failure (pending jobs exist and no daemon is running), it queues behind them without starting the worker.
    - `/landfix` (`/land fix`): writes a job ID sorted ahead of all existing pending jobs and starts `land-worker.sh` immediately so the fix lands first and unblocks the queue.
+
+## Using with Rex
+
+`landq session` sets up a persistent [Rex](https://www.superlogical.com/rex) monitor session labeled `land` with two panes:
+
+- **Top pane:** live `landq` status refreshed every 2s.
+- **Bottom pane (60%):** `landq log -f` tailing `worker.log`.
+
+As jobs run, `land-worker.sh` drives Rex's UI through two mechanisms:
+
+1. **OSC 7501 (Program Status Protocol):** the worker writes `OSC 7501` sequences (`working`, `done`, `error`) into `worker.log`. Because the bottom pane tails that file, Rex automatically shows an in-progress spinner in the tab/session picker while a job is landing and raises an attention indicator when it completes or fails.
+2. **Session labels:** the worker renames the `land` session via `rex session rename` between `land`, `land-running`, and `land-FAILED`.
+
+After a failure, run `landq ack` to emit `OSC 7501` `state=clear` and rename `land-FAILED` back to `land`.
 
 ## macOS tip: copy-on-write worktrees
 
