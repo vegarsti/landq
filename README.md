@@ -2,22 +2,60 @@
 
 Local merge queue.
 
-## Components
+A filesystem-backed FIFO queue and background worker that lands commits onto `origin/main` one job at a time without ever touching your current branch, index, or working tree.
 
-- `bin/landq` — Unix-style CLI for inspecting and controlling the per-repo land queue (`status`, `ls`, `log`, `wait`, `rm`, `front`, `resume`, `retry`, `ack`, `session`).
-- `bin/unlanded` — Lists unlanded commits across `main` and linked git worktrees using patch-id matching (`git cherry`).
-- `extension/land.ts` — Pi `/land` extension with fast-LLM commit suggestion (`radius/deepseek-v4.1-flash`) and interactive multi-select.
-- `scripts/land-worker.sh` — Background FIFO queue worker that cherry-picks into a temporary detached worktree, pushes to `origin/main`, watches `.github/workflows/deploy.yml`, and optionally verifies live deployment.
+## How it works
 
-## Install
+Each git repository gets its own queue directory under `~/.pi/agent/land-queue/<repo>-<sha1>/` (keyed by the main worktree root, so linked worktrees share one queue).
 
-```sh
-./install.sh
+When a job is enqueued, `scripts/land-worker.sh` runs detached in the background (coordinated via `worker.lock` + `standby.lock` so only one worker drains a repo at a time and jobs enqueued during shutdown aren't orphaned):
+
+1. Waits for any in-progress `.github/workflows/deploy.yml` run on `main` to finish.
+2. Fetches `origin/main` and creates a temporary detached worktree (`/tmp/pi-land-XXXXXX`).
+3. Cherry-picks the job's commits in order and pushes `HEAD:main`.
+4. Watches `deploy.yml` for the pushed SHA (following newer runs if superseded/cancelled).
+5. Writes a `.result.json` record into `done/` or `failed/` and cleans up the temp worktree.
+
+**Failure handling:**
+- **Job-local failures** (e.g. cherry-pick conflict, exit `10`): marks the job failed and continues draining independent queued jobs.
+- **Unhealthy `main` deploy** (`exit 20` or `40`): stops draining and leaves remaining jobs in `pending/` so nothing else piles onto a broken `main`. Land a fix first (`/landfix`) or resume manually (`landq resume`).
+
+**Rex integration:** the worker emits OSC 7501 status updates into `worker.log` and renames a Rex session labeled `land` between `land`, `land-running`, and `land-FAILED`.
+
+## Queue interface
+
+Producers and tools interact through the queue directory:
+
+```text
+~/.pi/agent/land-queue/<repo>-<sha1>/
+├── pending/<id>.job            # FIFO-ordered JSON jobs (sorted by filename)
+├── active/<id>.job             # Currently running job
+├── done/<id>.job               # Completed job + <id>.result.json
+├── failed/<id>.job             # Failed job + <id>.result.json
+├── logs/<id>.log               # Per-job log
+├── worker.log                  # Combined daemon log
+├── worker.lock/pid             # Active daemon lock
+└── standby.lock/pid            # Single standby waiter lock
 ```
 
-This symlinks each component into `~/.local/bin` and `~/.pi/agent`.
+A `.job` file is JSON:
 
-## Usage
+```json
+{
+  "id": "1796911109701-ba590b",
+  "createdAt": "2026-12-10T14:58:29.701Z",
+  "repo": "/path/to/repo",
+  "shas": ["4b5356fd4..."],
+  "subjects": ["4b5356fd4 feat(client): ..."],
+  "verifyRadius": false
+}
+```
+
+Any tool can enqueue work by writing `<id>.job` into `pending/` and spawning `land-worker.sh <queue_dir>`.
+
+## `landq` CLI
+
+Run from anywhere inside a git repository (or any of its worktrees):
 
 ```sh
 landq                    # daemon status, active/pending queue, and recent jobs
@@ -32,13 +70,52 @@ landq ack                # acknowledge latest failure (clears Rex label & status
 landq session            # create/ensure persistent Rex "land" monitor session
 ```
 
+`bin/unlanded` is a companion CLI (`unlanded [--all]`) that lists unlanded commits across `main` and all linked worktrees using `git cherry` patch-id matching.
+
 ### Exit codes (`landq wait`)
 
-| Code | Meaning |
-| ---: | --- |
-| `0` | `live` — landed, deploy succeeded, live verified |
-| `10` | `conflict` — cherry-pick conflict |
-| `20` | `blocked` — blocked on main deploy |
-| `30` | `push_failed` — `git push origin HEAD:main` failed |
-| `40` | `deploy_failed` — `deploy.yml` failed for pushed commit |
-| `50` | `run_timeout` — `deploy.yml` run not found / timed out |
+| Code | Status | Meaning |
+| ---: | --- | --- |
+| `0` | `live` | Landed, deploy succeeded, live verified |
+| `10` | `conflict` | Cherry-pick conflict |
+| `20` | `blocked` | Blocked on `main` deploy |
+| `30` | `push_failed` | `git push origin HEAD:main` failed |
+| `40` | `deploy_failed` | `deploy.yml` failed for pushed commit |
+| `50` | `run_timeout` | `deploy.yml` run not found / timed out |
+
+## Pi `/land` & `/landfix` extension
+
+`extension/land.ts` is a Pi extension that acts as the interactive front-end to `landq`:
+
+```text
+/land                    # suggest & multi-select commit(s) to land
+/land <description>      # suggest commit(s) matching description & multi-select
+/land <sha> [sha2...]    # land specific commit(s) in order
+/land <oldest>..<newest> # land a commit range
+/land fix [args]         # jump a fix commit to the front of the queue & resume
+/landfix [args]          # shorthand for /land fix
+/land status             # show daemon status, queue, and recent exit codes
+/land unlanded           # show unlanded commits across main & recent worktrees
+/land logs               # show tail of worker.log
+/land clear              # clear pending queue items
+```
+
+### How `/land` hooks into `landq`
+
+1. **Discovery & dedup:** Scans `main` and recent linked worktrees for commits ahead of `origin/main`, filtering out commits already landed or queued via `git patch-id`.
+2. **Selection:** For bare `/land` or natural-language hints, asks `radius/deepseek-v4.1-flash` (using the current session + `Pi-Session` trailers) which commits you mean and opens an interactive multi-select checklist with those pre-checked. Explicit SHAs/ranges skip the LLM and prompt for confirmation directly.
+3. **Enqueue:** Writes a `.job` file into the repo's `pending/` directory:
+   - Normal `/land`: appends to `pending/`. If the queue is paused after a deploy failure (pending jobs exist and no daemon is running), it queues behind them without starting the worker.
+   - `/landfix` (`/land fix`): writes a job ID sorted ahead of all existing pending jobs and starts `land-worker.sh` immediately so the fix lands first and unblocks the queue.
+
+## Install
+
+```sh
+./install.sh
+```
+
+Symlinks:
+- `bin/landq` → `~/.local/bin/landq` (and `~/.local/bin/land-wait`)
+- `bin/unlanded` → `~/.local/bin/unlanded`
+- `extension/land.ts` → `~/.pi/agent/extensions/land.ts`
+- `scripts/land-worker.sh` → `~/.pi/agent/scripts/land-worker.sh`
