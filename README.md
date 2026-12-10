@@ -108,6 +108,14 @@ landq session            # create/ensure persistent Rex "land" monitor session
    - Normal `/land`: appends to `pending/`. If the queue is paused after a deploy failure (pending jobs exist and no daemon is running), it queues behind them without starting the worker.
    - `/landfix` (`/land fix`): writes a job ID sorted ahead of all existing pending jobs and starts `land-worker.sh` immediately so the fix lands first and unblocks the queue.
 
+## macOS tip: copy-on-write worktrees
+
+`landq` pairs well with running parallel branches/agents in linked `git worktree`s:
+
+- All linked worktrees share the same per-repo queue (resolved from the main worktree root), and `land-worker.sh` cherry-picks in its own temporary detached worktree—so landing from one worktree never disturbs any other worktree's branch or dirty files.
+- `unlanded` and `/land` automatically scan `main` and all linked worktrees and deduplicate already-landed commits by `git patch-id`.
+- On macOS (APFS), cloning `node_modules`, build caches, and `.env` into a new worktree with `cp -cR` (copy-on-write) is near-instant and uses negligible extra disk space until files diverge, making per-task worktrees cheap enough to spin up freely.
+
 ## Install
 
 ```sh
