@@ -1,6 +1,6 @@
 # landq
 
-Deterministic, FIFO-queued landing pipeline for Pi's `/land` workflow.
+Local merge queue.
 
 ## Components
 
