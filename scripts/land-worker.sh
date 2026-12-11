@@ -388,7 +388,7 @@ process_job() {
   first_subj="$(jq -r '.subjects[0] // ""' "$active_file")"
   write_result "$DONE_DIR" "$job_id" 0 "live" "$new_sha" "$DEPLOYED_SHA" "Landed and verified live" "$active_file"
   mv "$active_file" "$DONE_DIR/$job_name"
-  update_rex_land_label "land" "done" "Live (${DEPLOYED_SHA:0:9}): ${first_subj:-${DEPLOYED_SHA:0:9}}"
+  update_rex_land_label "land" "clear"
   log "=== Job $job_id complete (exit 0) ==="
   return 0
 }
