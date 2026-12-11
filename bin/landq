@@ -310,9 +310,6 @@ cmd_resume() {
 cmd_ack() {
   local qdir="$1"
   date +%s > "$qdir/acked_at"
-  if [[ -f "$qdir/worker.log" ]]; then
-    printf '\033]7501;state=clear\033\\\n' >> "$qdir/worker.log"
-  fi
   if command -v rex >/dev/null 2>&1; then
     local sid
     sid="$(rex ls --json 2>/dev/null | jq -r '.sessions[] | select(.label == "land-FAILED") | .session_id' | head -n 1 || true)"
@@ -327,7 +324,8 @@ cmd_watch() {
   local qdir="$1"
   local interval="${2:-2}"
   local prev=""
-  trap 'printf "\033[?25h"; exit 0' INT TERM EXIT
+  local last_err_id=""
+  trap 'printf "\033]7501;state=clear\033\\\033[?25h"; exit 0' INT TERM EXIT
   printf '\033[?25l\033[2J\033[H'
   while true; do
     local out
@@ -341,6 +339,36 @@ cmd_watch() {
       done <<< "$out"
       printf '\033[J\033[?2026l'
     fi
+
+    # Emit OSC 7501 ONLY for unacked failures (never working/done, so normal deploys are silent in Rex)
+    local latest_res err_id="" err_msg=""
+    latest_res="$(find "$qdir/done" "$qdir/failed" -maxdepth 1 -name '*.result.json' -print0 2>/dev/null \
+      | xargs -0 -I{} sh -c 'printf "%s\t%s\n" "$(basename "$1")" "$1"' _ {} \
+      | sort -r | head -n 1 | cut -f2 || true)"
+    if [[ -n "$latest_res" ]]; then
+      local code res_mtime ack_ts
+      code="$(jq -r '.exitCode // 0' "$latest_res" 2>/dev/null || echo 0)"
+      if [[ "$code" -ne 0 ]]; then
+        res_mtime="$(stat -f %m "$latest_res" 2>/dev/null || echo 0)"
+        ack_ts="$(cat "$qdir/acked_at" 2>/dev/null || echo 0)"
+        if [[ "$res_mtime" -gt "$ack_ts" ]]; then
+          err_id="$(basename "$latest_res")"
+          err_msg="$(jq -r '"\(.status): \(.subjects[0] // .message)"' "$latest_res" 2>/dev/null || echo "land failed")"
+        fi
+      fi
+    fi
+
+    if [[ "$err_id" != "$last_err_id" ]]; then
+      last_err_id="$err_id"
+      if [[ -n "$err_id" ]]; then
+        local b64
+        b64="$(printf '%s' "$err_msg" | tr '\r\n\t' '   ' | base64 | tr -d '\n')"
+        printf '\033]7501;app=landq:state=error:msg=%s\033\\' "$b64"
+      else
+        printf '\033]7501;state=clear\033\\'
+      fi
+    fi
+
     sleep "$interval"
   done
 }

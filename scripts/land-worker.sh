@@ -37,25 +37,8 @@ log() {
   fi
 }
 
-emit_osc7501() {
-  local state="$1"
-  local msg="${2:-}"
-  if [[ "$state" == "clear" ]]; then
-    printf '\033]7501;state=clear\033\\\n'
-    return 0
-  fi
-  local b64
-  b64="$(printf '%s' "$msg" | tr '\r\n\t' '   ' | base64 | tr -d '\n')"
-  printf '\033]7501;app=landq:state=%s:msg=%s\033\\\n' "$state" "$b64"
-}
-
 update_rex_land_label() {
   local new_label="$1"
-  local osc_state="${2:-}"
-  local osc_msg="${3:-}"
-  if [[ -n "$osc_state" ]]; then
-    emit_osc7501 "$osc_state" "$osc_msg"
-  fi
   command -v rex >/dev/null 2>&1 || return 0
   local sid
   sid="$(rex ls --json 2>/dev/null | jq -r '.sessions[] | select(.label == "land" or .label == "land-running" or .label == "land-FAILED") | .session_id' | head -n 1 || true)"
