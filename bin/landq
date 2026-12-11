@@ -323,6 +323,28 @@ cmd_ack() {
   echo "acked"
 }
 
+cmd_watch() {
+  local qdir="$1"
+  local interval="${2:-2}"
+  local prev=""
+  trap 'printf "\033[?25h"; exit 0' INT TERM EXIT
+  printf '\033[?25l\033[2J\033[H'
+  while true; do
+    local out
+    out="$(cmd_status "$qdir" | column -t -s $'\t')"
+    if [[ "$out" != "$prev" ]]; then
+      prev="$out"
+      # Synchronized in-place redraw (no full-screen clear flash)
+      printf '\033[?2026h\033[H'
+      while IFS= read -r line; do
+        printf '%s\033[K\n' "$line"
+      done <<< "$out"
+      printf '\033[J\033[?2026l'
+    fi
+    sleep "$interval"
+  done
+}
+
 cmd_session() {
   local repo_root
   repo_root="$(git worktree list --porcelain | awk '/^worktree /{print substr($0, 10); exit}')"
@@ -333,7 +355,7 @@ cmd_session() {
     return 0
   fi
   local out sid blk
-  out="$(rex new land -c "$repo_root" -- sh -c 'while true; do clear; landq; sleep 2; done')"
+  out="$(rex new land -c "$repo_root" -- landq watch)"
   sid="$(rex ls --json 2>/dev/null | jq -r '.sessions[] | select(.label == "land") | .session_id' | head -n 1 || true)"
   if [[ -n "$sid" ]]; then
     blk="$(rex session inspect "$sid" --json 2>/dev/null | jq -r '.windows[0].focused_block_id // empty' || true)"
@@ -365,6 +387,7 @@ case "$SUB" in
   resume)  cmd_resume "$QDIR" ;;
   retry)   cmd_retry "$QDIR" "${2:---latest}" ;;
   ack)     cmd_ack "$QDIR" ;;
+  watch)   cmd_watch "$QDIR" "${2:-2}" ;;
   session) cmd_session ;;
   *)       cmd_wait "$QDIR" "$SUB" ;;
 esac
