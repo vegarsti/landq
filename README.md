@@ -110,18 +110,20 @@ landq session            # create/ensure persistent Rex "land" monitor session
 
 `landq` uses [Rex](https://www.superlogical.com/rex)'s native **Program Status Protocol (`OSC 7501`)** so landing status surfaces in Rex's Activity View.
 
-Run `landq session` once to create a persistent Rex session labeled `land` with two panes:
+Open a dedicated dashboard tab from the repository you want to monitor:
 
-- **Top pane:** live `landq` status refreshed every 2s.
-- **Bottom pane (60%):** `landq log -f` tailing `worker.log`.
+```sh
+rex window new -s "$REX_SESSION" landq --focus=false -c "$PWD" -- landq watch --rex
+```
 
-As jobs run, `land-worker.sh` writes `OSC 7501` sequences directly into `worker.log` (which the bottom pane tails) and updates the session label via `rex session rename`:
+The tab shows the active SHA and queued count, or the last live SHA. Open it
+for queue details, recent results and the worker log. Activity reports working,
+paused and failed jobs. Successful jobs update the tab title silently.
+An unacknowledged failure takes priority
+in Activity; `landq ack` clears it without retrying.
 
-- **Working:** renames to `land-running` and emits `state=working` (shows Rex's spinner while deploying).
-- **Live:** renames back to `land` and emits `state=done`.
-- **Failed:** renames to `land-FAILED` and emits `state=error`, lighting up natively in Rex's **Activity View** so broken deploys or cherry-pick conflicts don't go unnoticed even if you closed or switched away from the Pi session that ran `/land`.
-
-Run `landq ack` after investigating a failure to emit `OSC 7501` `state=clear` and rename `land-FAILED` back to `land`.
+Plain `landq watch` reports only failures and never renames the tab. For a
+separate persistent session with a log pane, use `landq session` instead.
 
 ## macOS tip: copy-on-write worktrees
 

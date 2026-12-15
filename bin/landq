@@ -13,6 +13,7 @@ set -euo pipefail
 #   landq resume             Start the daemon to drain a paused pending queue
 #   landq retry [id|sha]     Re-enqueue a failed job (default: latest) and start daemon
 #   landq ack                Acknowledge latest failure (clears Rex label & status)
+#   landq watch [--rex]      Live dashboard; --rex updates a dedicated tab and Activity
 #   landq session            Create or ensure the persistent Rex "land" monitor session
 #
 # Exit codes for `wait`:
@@ -22,7 +23,7 @@ AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 WORKER_SCRIPT="$AGENT_DIR/scripts/land-worker.sh"
 
 usage() {
-  sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 resolve_queue_dir() {
@@ -94,12 +95,21 @@ is_in_flight() {
   return 1
 }
 
+# Sort by job filename across both buckets without spawning a shell per result.
+recent_results() {
+  { find "$1/done" "$1/failed" -maxdepth 1 -name '*.result.json' 2>/dev/null || :; } \
+    | awk -F/ '{print $NF "\t" $0}' | sort -r | sed -n '1,5p' | cut -f2-
+}
+
 cmd_status() {
   local qdir="$1"
   local pid=""
   pid="$(daemon_pid "$qdir" || true)"
   local pending_count
-  pending_count="$(find "$qdir/pending" -maxdepth 1 -name '*.job' 2>/dev/null | wc -l | tr -d ' ')"
+  pending_count=0
+  if [[ -d "$qdir/pending" ]]; then
+    pending_count="$(find "$qdir/pending" -maxdepth 1 -name '*.job' 2>/dev/null | wc -l | tr -d ' ')"
+  fi
 
   {
     if [[ -n "$pid" ]]; then
@@ -129,9 +139,7 @@ cmd_status() {
          else "-" end),
         ((.subjects[0] // .id) | sub("^[0-9a-f]{7,40} "; ""))
       ] | @tsv' "$f"
-    done < <(find "$qdir/done" "$qdir/failed" -maxdepth 1 -name '*.result.json' -print0 2>/dev/null \
-      | xargs -0 -I{} sh -c 'printf "%s\t%s\n" "$(basename "$1")" "$1"' _ {} \
-      | sort -r | head -n 5 | cut -f2)
+    done < <(recent_results "$qdir")
   } | if [[ -t 1 ]]; then column -t -s $'\t'; else cat; fi
 }
 
@@ -324,12 +332,22 @@ cmd_watch() {
   local qdir="$1"
   local interval="${2:-2}"
   local prev=""
-  local last_err_id=""
+  local window="" last_title="" last_status="clear:"
+  if [[ "$interval" == --rex ]]; then
+    interval=2
+    window="$(rex block inspect -s "${REX_SESSION:?Run in a dedicated Rex tab}" "${REX_BLOCK:?}" --json | jq -er '.block.window_id')"
+  fi
   trap 'printf "\033]7501;state=clear\033\\\033[?25h"; exit 0' INT TERM EXIT
   printf '\033[?25l\033[2J\033[H'
   while true; do
-    local out
-    out="$(cmd_status "$qdir" | column -t -s $'\t')"
+    local out rows
+    # Jobs can move between buckets during a refresh.
+    if ! rows="$(cmd_status "$qdir" 2>/dev/null)"; then sleep "$interval"; continue; fi
+    out="$(column -t -s $'\t' <<< "$rows")"
+    if [[ -n "$window" && -f "$qdir/worker.log" ]]; then
+      out+=$'\n\nWorker log\n'
+      out+="$(tail -n 8 "$qdir/worker.log" | LC_ALL=C tr -d '\000-\011\013-\037\177')"
+    fi
     if [[ "$out" != "$prev" ]]; then
       prev="$out"
       # Synchronized in-place redraw (no full-screen clear flash)
@@ -340,11 +358,8 @@ cmd_watch() {
       printf '\033[J\033[?2026l'
     fi
 
-    # Emit OSC 7501 ONLY for unacked failures (never working/done, so normal deploys are silent in Rex)
     local latest_res err_id="" err_msg=""
-    latest_res="$(find "$qdir/done" "$qdir/failed" -maxdepth 1 -name '*.result.json' -print0 2>/dev/null \
-      | xargs -0 -I{} sh -c 'printf "%s\t%s\n" "$(basename "$1")" "$1"' _ {} \
-      | sort -r | head -n 1 | cut -f2 || true)"
+    latest_res="$(recent_results "$qdir" | sed -n '1p')"
     if [[ -n "$latest_res" ]]; then
       local code res_mtime ack_ts
       code="$(jq -r '.exitCode // 0' "$latest_res" 2>/dev/null || echo 0)"
@@ -358,14 +373,44 @@ cmd_watch() {
       fi
     fi
 
-    if [[ "$err_id" != "$last_err_id" ]]; then
-      last_err_id="$err_id"
-      if [[ -n "$err_id" ]]; then
-        local b64
-        b64="$(printf '%s' "$err_msg" | tr '\r\n\t' '   ' | base64 | tr -d '\n')"
-        printf '\033]7501;app=landq:state=error:msg=%s\033\\' "$b64"
-      else
+    local state=clear msg="" title="landq · idle" key=""
+    if [[ -n "$window" ]]; then
+      local active pending
+      active="$(awk -F '\t' '$1=="active" {print $3 " " $4; exit}' <<< "$rows")"
+      pending="$(awk -F '\t' '$1=="pending" {n++} END {print n+0}' <<< "$rows")"
+      if [[ -n "$active" ]]; then
+        title="landq · ${active%% *}"
+        state=working
+        msg="Landing $active"
+        if (( pending )); then title+=" +$pending"; msg+=" · $pending queued"; fi
+      elif (( pending )); then
+        title="landq · $pending queued"
+        state=working
+        if [[ "$rows" == $'daemon\tpaused\t'* ]]; then title+=" · paused"; state=blocked; fi
+        msg="$title"
+      elif [[ -n "$latest_res" && "$code" == 0 ]]; then
+        local live
+        live="$(jq -r '(.deployedSha // .pushedSha // "")[0:9]' "$latest_res")"
+        title="landq · ✓ $live"
+      fi
+    fi
+    if [[ -n "$err_id" ]]; then
+      if [[ "$state" == clear ]]; then title="landq · failed"; else title="! $title"; fi
+      state=error
+      msg="$err_msg"
+      key="$err_id"
+    fi
+    if [[ -n "$window" && "$title" != "$last_title" ]]; then
+      if rex window rename -s "$REX_SESSION" "$window" "$title"; then last_title="$title"; fi
+    fi
+    if [[ "$state:$key$msg" != "$last_status" ]]; then
+      last_status="$state:$key$msg"
+      if [[ "$state" == clear ]]; then
         printf '\033]7501;state=clear\033\\'
+      else
+        local b64
+        b64="$(printf '%s' "$msg" | tr '\r\n\t' '   ' | base64 | tr -d '\n')"
+        printf '\033]7501;app=landq:state=%s:msg=%s\033\\' "$state" "$b64"
       fi
     fi
 
