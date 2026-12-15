@@ -373,21 +373,23 @@ cmd_watch() {
       fi
     fi
 
-    local state=clear msg="" title="landq · idle" key=""
+    local state=clear msg="" title="landq · idle" key="" busy=0
     if [[ -n "$window" ]]; then
       local active pending
       active="$(awk -F '\t' '$1=="active" {print $3 " " $4; exit}' <<< "$rows")"
       pending="$(awk -F '\t' '$1=="pending" {n++} END {print n+0}' <<< "$rows")"
       if [[ -n "$active" ]]; then
+        busy=1
         title="landq · ${active%% *}"
-        state=working
-        msg="Landing $active"
-        if (( pending )); then title+=" +$pending"; msg+=" · $pending queued"; fi
+        if (( pending )); then title+=" +$pending"; fi
       elif (( pending )); then
+        busy=1
         title="landq · $pending queued"
-        state=working
-        if [[ "$rows" == $'daemon\tpaused\t'* ]]; then title+=" · paused"; state=blocked; fi
-        msg="$title"
+        if [[ "$rows" == $'daemon\tpaused\t'* ]]; then
+          title+=" · paused"
+          state=blocked
+          msg="$title"
+        fi
       elif [[ -n "$latest_res" && "$code" == 0 ]]; then
         local live
         live="$(jq -r '(.deployedSha // .pushedSha // "")[0:9]' "$latest_res")"
@@ -395,7 +397,7 @@ cmd_watch() {
       fi
     fi
     if [[ -n "$err_id" ]]; then
-      if [[ "$state" == clear ]]; then title="landq · failed"; else title="! $title"; fi
+      if (( busy )); then title="! $title"; else title="landq · failed"; fi
       state=error
       msg="$err_msg"
       key="$err_id"

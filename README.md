@@ -117,8 +117,8 @@ rex window new -s "$REX_SESSION" landq --focus=false -c "$PWD" -- landq watch --
 ```
 
 The tab shows the active SHA and queued count, or the last live SHA. Open it
-for queue details, recent results and the worker log. Activity reports working,
-paused and failed jobs. Successful jobs update the tab title silently.
+for queue details, recent results and the worker log. Activity reports paused
+and failed jobs. Working and successful jobs update the tab title silently.
 An unacknowledged failure takes priority
 in Activity; `landq ack` clears it without retrying.
 
