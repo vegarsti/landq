@@ -1,8 +1,13 @@
 # landq
 
-Local merge queue.
+Local merge queue, delayed verification queue (`waitq/`), and unified dashboard (`q`).
 
 A filesystem-backed FIFO queue and background worker that lands commits onto `origin/main` one job at a time without ever touching your current branch, index, or working tree.
+
+This repository contains:
+- **`landq`** — merge queue and `/land` Pi extension (`bin/landq`, `scripts/land-worker.sh`, `extension/land.ts`)
+- **`waitq`** — delayed read-only verification queue and `/wait` Pi extension (`waitq/`)
+- **`q`** — unified CLI/Rex dashboard for both queues (`bin/q`)
 
 ## How it works
 
@@ -19,6 +24,8 @@ When a job is enqueued, `scripts/land-worker.sh` runs detached in the background
 **Failure handling:**
 - **Job-local failures** (e.g. cherry-pick conflict, exit `10`): marks the job failed and continues draining independent queued jobs.
 - **Unhealthy `main` deploy** (`exit 20` or `40`): stops draining and leaves remaining jobs in `pending/` so nothing else piles onto a broken `main`. Land a fix first (`/landfix`) or resume manually (`landq resume`).
+- **Auto-triage**: on `conflict` or `deploy_failed`, `land-worker.sh` enqueues an immediate read-only `waitq` job (`waitq add now ... --retries 0` and `waitq tick --detach`) to diagnose the run logs and open a `HOLD:` Rex tab. Disable with `LANDQ_AUTO_TRIAGE=0`.
+- **Auto-prune worktrees**: after a job is verified live, `land-worker.sh` removes clean linked worktrees whose commits were just landed and have no remaining unlanded commits. Disable with `LANDQ_AUTO_PRUNE_WORKTREES=0`.
 
 ## Queue interface
 
@@ -68,7 +75,7 @@ landq ack                # acknowledge latest failure (clears Rex label & status
 landq session            # create/ensure persistent Rex "land" monitor session
 ```
 
-`bin/unlanded` is a companion CLI (`unlanded [--all]`) that lists unlanded commits across `main` and all linked worktrees using `git cherry` patch-id matching.
+`bin/unlanded` is a companion CLI (`unlanded [--all]`) that lists unlanded commits across `main` and all linked worktrees using `git cherry` patch-id matching. Use `unlanded --prune [-n] [--force]` to remove clean linked worktrees whose commits are all on `origin/main`.
 
 ### Exit codes (`landq wait`)
 
@@ -106,6 +113,22 @@ landq session            # create/ensure persistent Rex "land" monitor session
    - Normal `/land`: appends to `pending/`. If the queue is paused after a deploy failure (pending jobs exist and no daemon is running), it queues behind them without starting the worker.
    - `/landfix` (`/land fix`): writes a job ID sorted ahead of all existing pending jobs and starts `land-worker.sh` immediately so the fix lands first and unblocks the queue.
 
+## Unified dashboard (`q`)
+
+`bin/q` combines every `landq` repo queue and the `waitq` queue into one status view and one Rex dashboard tab:
+
+```sh
+q                   # combined status across all landq repos and waitq
+q watch --rex       # live unified Rex tab (OSC 7501 status + title)
+q pane              # open a non-focused `q watch --rex` tab in current Rex session
+q ack               # acknowledge failures across all landq repos and waitq
+q open [id]         # open latest failed waitq check in pi
+```
+
+## Delayed verification queue (`waitq/`)
+
+`waitq` is a local `launchd`-backed, read-only delayed verification queue paired with `landq`. Schedule checks from Pi with `/wait` or the `waitq_schedule` tool, or from the CLI with `waitq add <when> <prompt>`. See [`waitq/README.md`](waitq/README.md) for CLI details and `/wait` extension usage.
+
 ## Using with Rex
 
 `landq` uses [Rex](https://www.superlogical.com/rex)'s native **Program Status Protocol (`OSC 7501`)** so landing status surfaces in Rex's Activity View.
@@ -142,5 +165,11 @@ separate persistent session with a log pane, use `landq session` instead.
 Symlinks:
 - `bin/landq` → `~/.local/bin/landq` (and `~/.local/bin/land-wait`)
 - `bin/unlanded` → `~/.local/bin/unlanded`
+- `bin/q` → `~/.local/bin/q`
+- `waitq/bin/waitq` → `~/.local/bin/waitq`
 - `extension/land.ts` → `~/.pi/agent/extensions/land.ts`
+- `waitq/extension/wait.ts` → `~/.pi/agent/extensions/wait.ts`
 - `scripts/land-worker.sh` → `~/.pi/agent/scripts/land-worker.sh`
+- `waitq/scripts/wait-worker.mjs` → `~/.pi/agent/scripts/wait-worker.mjs`
+
+After moving `waitq` into this repo, re-run `waitq daemon install` if you use the macOS `launchd` ticker so its plist points at the new `waitq/scripts/wait-worker.mjs` path.

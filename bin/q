@@ -1,0 +1,529 @@
+#!/usr/bin/env node
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+
+const AGENT_DIR = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+const LAND_ROOT = join(AGENT_DIR, "land-queue");
+const WAIT_ROOT = process.env.WAITQ_DIR || join(AGENT_DIR, "wait-queue");
+
+function usage() {
+  console.log(`q — unified dashboard & control plane for landq + waitq
+
+Usage:
+  q                   Combined status across all landq repos and waitq
+  q status            Same as \`q\`
+  q watch [--rex]     Live unified dashboard (with Rex OSC 7501 status & tab title)
+  q pane              Open a non-focused \`q watch --rex\` tab in the current Rex session
+  q ack               Acknowledge failures across all landq repos and waitq
+  q open [id]         Open a waitq job (default: latest failed check / landq triage) in pi`);
+}
+
+function readJsonSafe(filePath) {
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function isPidAlive(pidPath) {
+  if (!existsSync(pidPath)) return null;
+  const pid = Number(readFileSync(pidPath, "utf8").trim());
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    process.kill(pid, 0);
+    return pid;
+  } catch {
+    return null;
+  }
+}
+
+function readAckedAtMs(dir) {
+  const p = join(dir, "acked_at");
+  if (!existsSync(p)) return 0;
+  const secs = Number(readFileSync(p, "utf8").trim());
+  return Number.isFinite(secs) ? secs * 1000 : 0;
+}
+
+function formatRelTime(isoString, nowMs = Date.now()) {
+  const t = Date.parse(isoString);
+  if (!Number.isFinite(t)) return isoString || "";
+  const diff = t - nowMs;
+  const abs = Math.abs(diff);
+  if (abs < 60_000) return diff >= 0 ? "due now" : "just now";
+  const mins = Math.round(abs / 60_000);
+  if (mins < 60) return diff >= 0 ? `in ${mins}m` : `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  if (hrs < 48) {
+    const s = rem > 0 ? `${hrs}h${rem}m` : `${hrs}h`;
+    return diff >= 0 ? `in ${s}` : `${s} ago`;
+  }
+  const days = Math.round(hrs / 24);
+  return diff >= 0 ? `in ${days}d` : `${days}d ago`;
+}
+
+function readLandRepo(repoDir) {
+  const full = join(LAND_ROOT, repoDir);
+  const repoName = repoDir.replace(/-[0-9a-f]{12}$/, "");
+  const pid = isPidAlive(join(full, "worker.lock", "pid"));
+  const ackedAtMs = readAckedAtMs(full);
+
+  const readJobs = (sub) => {
+    const dir = join(full, sub);
+    if (!existsSync(dir)) return [];
+    return readdirSync(dir)
+      .filter((f) => f.endsWith(".job"))
+      .sort()
+      .map((f) => readJsonSafe(join(dir, f)))
+      .filter(Boolean);
+  };
+
+  const active = readJobs("active");
+  const pending = readJobs("pending");
+
+  const results = [];
+  for (const sub of ["done", "failed"]) {
+    const dir = join(full, sub);
+    if (!existsSync(dir)) continue;
+    for (const f of readdirSync(dir)) {
+      if (!f.endsWith(".result.json")) continue;
+      const p = join(dir, f);
+      const data = readJsonSafe(p);
+      if (!data) continue;
+      let mtimeMs = Date.parse(data.finishedAt || "") || 0;
+      try {
+        mtimeMs = statSync(p).mtimeMs;
+      } catch {}
+      results.push({ ...data, _mtimeMs: mtimeMs, _bucket: sub });
+    }
+  }
+  results.sort((a, b) => b._mtimeMs - a._mtimeMs);
+
+  const latest = results[0] || null;
+  const unackedFail =
+    latest && latest.exitCode !== 0 && latest._mtimeMs > ackedAtMs ? latest : null;
+  const paused = !pid && pending.length > 0;
+  const workerLog = join(full, "worker.log");
+  let logMtimeMs = 0;
+  if (existsSync(workerLog)) {
+    try {
+      logMtimeMs = statSync(workerLog).mtimeMs;
+    } catch {}
+  }
+
+  return {
+    dir: full,
+    repoName,
+    pid,
+    paused,
+    active,
+    pending,
+    recent: results.slice(0, 3),
+    latest,
+    unackedFail,
+    workerLog,
+    logMtimeMs,
+  };
+}
+
+function readLandState() {
+  if (!existsSync(LAND_ROOT)) return [];
+  const entries = readdirSync(LAND_ROOT, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => readLandRepo(d.name));
+  // Show repos with active/pending/paused/unacked first, then most recently active
+  entries.sort((a, b) => {
+    const score = (x) =>
+      (x.active.length ? 100 : 0) +
+      (x.unackedFail ? 50 : 0) +
+      (x.paused ? 40 : 0) +
+      (x.pending.length ? 20 : 0);
+    const diff = score(b) - score(a);
+    if (diff !== 0) return diff;
+    return (b.latest?._mtimeMs || 0) - (a.latest?._mtimeMs || 0);
+  });
+  return entries;
+}
+
+function readWaitState() {
+  const pid = isPidAlive(join(WAIT_ROOT, "worker.lock", "pid"));
+  const ackedAtMs = readAckedAtMs(WAIT_ROOT);
+  const readBucket = (bucket) => {
+    const dir = join(WAIT_ROOT, bucket);
+    if (!existsSync(dir)) return [];
+    return readdirSync(dir)
+      .filter((f) => f.endsWith(".job.json"))
+      .sort()
+      .map((f) => {
+        const job = readJsonSafe(join(dir, f));
+        if (!job) return null;
+        const resPath = join(dir, `${job.id}.result.json`);
+        const result = existsSync(resPath) ? readJsonSafe(resPath) : null;
+        const ts = Date.parse(result?.finishedAt || job.dueAt || job.createdAt || "") || 0;
+        return { bucket, job, result, ts };
+      })
+      .filter(Boolean);
+  };
+
+  const active = readBucket("active");
+  const scheduled = readBucket("scheduled");
+  const failed = readBucket("failed").sort((a, b) => b.ts - a.ts);
+  const done = readBucket("done").sort((a, b) => b.ts - a.ts);
+  const unackedFails = failed.filter((e) => e.ts > ackedAtMs);
+
+  const workerLog = join(WAIT_ROOT, "worker.log");
+  let logMtimeMs = 0;
+  if (existsSync(workerLog)) {
+    try {
+      logMtimeMs = statSync(workerLog).mtimeMs;
+    } catch {}
+  }
+
+  return {
+    pid,
+    active,
+    scheduled,
+    failed,
+    done,
+    unackedFails,
+    workerLog,
+    logMtimeMs,
+  };
+}
+
+function computeRexSignal(landRepos, wait) {
+  const activeLand = landRepos.find((r) => r.active.length > 0);
+  const pausedLand = landRepos.find((r) => r.paused);
+  const failedLand = landRepos.find((r) => r.unackedFail);
+  const totalPendingLand = landRepos.reduce((n, r) => n + r.pending.length, 0);
+  const activeWait = wait.active[0] || null;
+  const failedWait = wait.unackedFails[0] || null;
+
+  let state = "clear";
+  let msg = "";
+  let title = "q · ✓ idle";
+  let key = "";
+  let busy = false;
+
+  if (activeLand && activeWait) {
+    busy = true;
+    const sha = (activeLand.active[0].shas?.[0] || "").slice(0, 7);
+    title = `q · land ${sha} + wait`;
+    state = "working";
+    msg = `Landing ${sha} & checking ${activeWait.job.title}`;
+  } else if (activeLand) {
+    busy = true;
+    const sha = (activeLand.active[0].shas?.[0] || "").slice(0, 7);
+    title = `q · land ${sha}${totalPendingLand ? ` +${totalPendingLand}` : ""}`;
+    state = "working";
+    msg = `Landing ${activeLand.active[0].subjects?.[0] || sha}`;
+  } else if (activeWait) {
+    busy = true;
+    title = `q · wait checking`;
+    state = "working";
+    msg = `Checking ${activeWait.job.title}`;
+  } else if (pausedLand) {
+    busy = true;
+    title = `q · paused (${pausedLand.pending.length})`;
+    state = "blocked";
+    msg = `landq paused (${pausedLand.repoName}): ${pausedLand.pending.length} pending`;
+  } else if (wait.scheduled.length > 0) {
+    title = `q · ${wait.scheduled.length} wait`;
+  }
+
+  if (failedLand) {
+    title = busy ? `! ${title}` : `q · land failed`;
+    state = "error";
+    msg = `landq ${failedLand.repoName} ${failedLand.unackedFail.status}: ${failedLand.unackedFail.subjects?.[0] || failedLand.unackedFail.message}`;
+    key = `land:${failedLand.unackedFail.id}`;
+  } else if (failedWait) {
+    title = busy ? `! ${title}` : `q · wait failed`;
+    state = "error";
+    msg = `waitq FAIL: ${failedWait.job.title}`;
+    key = `wait:${failedWait.job.id}`;
+  }
+
+  return { state, msg, title, key };
+}
+
+function renderDashboard(landRepos, wait, includeLog = false) {
+  const now = new Date();
+  const lines = [
+    `q · ${now.toISOString().slice(0, 19).replace("T", " ")}Z`,
+    "",
+    "LANDQ",
+  ];
+
+  if (landRepos.length === 0) {
+    lines.push("  (no landq repos)");
+  } else {
+    for (const r of landRepos) {
+      const daemon = r.pid
+        ? `running (pid ${r.pid})`
+        : r.paused
+          ? `PAUSED (${r.pending.length} pending)`
+          : "idle";
+      lines.push(`  ${r.repoName} · ${daemon}`);
+      for (const j of r.active) {
+        lines.push(`    ACTIVE   ${(j.shas?.[0] || "").slice(0, 9)}  ${j.subjects?.[0] || j.id}`);
+      }
+      for (const j of r.pending.slice(0, 5)) {
+        lines.push(`    PENDING  ${(j.shas?.[0] || "").slice(0, 9)}  ${j.subjects?.[0] || j.id}`);
+      }
+      if (r.pending.length > 5) {
+        lines.push(`    … +${r.pending.length - 5} more pending`);
+      }
+      for (const res of r.recent) {
+        const tag = res.exitCode === 0 ? "LIVE   " : "FAILED ";
+        const sha = (res.deployedSha || res.pushedSha || res.shas?.[0] || "").slice(0, 9).padEnd(9);
+        const subj = res.subjects?.[0] || res.message || res.id;
+        const ago = formatRelTime(res.finishedAt, now.getTime()).padEnd(10);
+        const unackedMark = r.unackedFail && r.unackedFail.id === res.id ? " [unacked]" : "";
+        lines.push(`    ${tag}  ${sha}  ${ago}  ${subj}${unackedMark}`);
+      }
+    }
+  }
+
+  lines.push("");
+  lines.push(
+    `WAITQ · worker: ${wait.pid ? `running (pid ${wait.pid})` : "idle"} · scheduled: ${wait.scheduled.length} · unacked fail: ${wait.unackedFails.length}`,
+  );
+
+  for (const e of wait.active) {
+    lines.push(`  RUNNING  ${e.job.id}  ${basename(e.job.repo).padEnd(10)}  ${e.job.title}`);
+  }
+  for (const e of wait.scheduled.slice(0, 6)) {
+    const due = formatRelTime(e.job.dueAt, now.getTime()).padEnd(10);
+    lines.push(`  WAIT     ${e.job.id}  ${basename(e.job.repo).padEnd(10)}  ${due}  ${e.job.title}`);
+  }
+  for (const e of wait.failed.slice(0, 4)) {
+    const unacked = wait.unackedFails.some((u) => u.job.id === e.job.id) ? " [unacked]" : "";
+    const sum = e.result?.summary ? ` — ${e.result.summary.slice(0, 65)}` : "";
+    lines.push(`  FAIL     ${e.job.id}  ${basename(e.job.repo).padEnd(10)}  ${e.job.title}${unacked}${sum}`);
+  }
+  for (const e of wait.done.slice(0, 4)) {
+    const ago = formatRelTime(e.result?.finishedAt || e.job.dueAt, now.getTime()).padEnd(10);
+    lines.push(`  PASS     ${e.job.id}  ${basename(e.job.repo).padEnd(10)}  ${ago}  ${e.job.title}`);
+  }
+  if (!wait.active.length && !wait.scheduled.length && !wait.failed.length && !wait.done.length) {
+    lines.push("  (no checks)");
+  }
+
+  if (includeLog) {
+    const candidates = [
+      ...landRepos.map((r) => ({ label: `landq:${r.repoName}`, path: r.workerLog, mtime: r.logMtimeMs })),
+      { label: "waitq", path: wait.workerLog, mtime: wait.logMtimeMs },
+    ]
+      .filter((c) => c.mtime > 0 && existsSync(c.path))
+      .sort((a, b) => b.mtime - a.mtime);
+
+    if (candidates[0]) {
+      try {
+        const raw = readFileSync(candidates[0].path, "utf8")
+          .replace(/[\x00-\x09\x0b-\x1f\x7f]/g, "")
+          .trimEnd()
+          .split("\n")
+          .slice(-6);
+        lines.push("", `Recent log (${candidates[0].label})`);
+        for (const l of raw) lines.push(`  ${l}`);
+      } catch {}
+    }
+  }
+
+  return lines.join("\n");
+}
+
+function cmdStatus() {
+  const landRepos = readLandState();
+  const wait = readWaitState();
+  console.log(renderDashboard(landRepos, wait, false));
+}
+
+function cmdAck() {
+  const nowSec = `${Math.floor(Date.now() / 1000)}\n`;
+  let count = 0;
+  if (existsSync(LAND_ROOT)) {
+    for (const d of readdirSync(LAND_ROOT, { withFileTypes: true })) {
+      if (!d.isDirectory()) continue;
+      writeFileSync(join(LAND_ROOT, d.name, "acked_at"), nowSec, "utf8");
+      count++;
+    }
+  }
+  if (existsSync(WAIT_ROOT)) {
+    writeFileSync(join(WAIT_ROOT, "acked_at"), nowSec, "utf8");
+    count++;
+  }
+  try {
+    const raw = execFileSync("rex", ["ls", "--json"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    const sessions = JSON.parse(raw)?.sessions ?? [];
+    for (const s of sessions) {
+      if (s.label === "land-FAILED" && s.session_id) {
+        execFileSync("rex", ["session", "rename", s.session_id, "land"], { stdio: "ignore" });
+      }
+    }
+  } catch {}
+  console.log(`acked (${count} queue(s))`);
+}
+
+function cmdOpen(idArg) {
+  let targetId = idArg;
+  if (!targetId) {
+    const wait = readWaitState();
+    const latest = wait.unackedFails[0] || wait.failed[0] || wait.done[0];
+    if (!latest) {
+      console.error("q open: no waitq jobs available to open.");
+      process.exit(1);
+    }
+    targetId = latest.job.id;
+  }
+  const res = spawnSync("waitq", ["open", targetId], { stdio: "inherit" });
+  process.exit(res.status ?? 0);
+}
+
+function resolveRexContext() {
+  let sessionId = process.env.REX_SESSION || null;
+  let windowId = null;
+  try {
+    if (process.env.REX_BLOCK) {
+      const info = JSON.parse(
+        execFileSync("rex", ["block", "inspect", process.env.REX_BLOCK, "--json"], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }),
+      );
+      sessionId = sessionId || info?.session_id || null;
+      windowId = info?.block?.window_id || null;
+    }
+  } catch {}
+  if (!sessionId || !windowId) {
+    try {
+      const who = JSON.parse(
+        execFileSync("rex", ["whoami", "--json"], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }),
+      );
+      sessionId = sessionId || who?.session_id || null;
+      windowId = windowId || who?.window_id || null;
+    } catch {}
+  }
+  return { sessionId, windowId };
+}
+
+function cmdPane() {
+  const { sessionId } = resolveRexContext();
+  if (!sessionId) {
+    console.error("q pane: could not resolve a Rex session (run inside Rex).");
+    process.exit(1);
+  }
+  const res = spawnSync(
+    "rex",
+    ["window", "new", "-s", sessionId, "q", "--focus=false", "-c", process.cwd(), "--", "q", "watch", "--rex"],
+    { stdio: "inherit" },
+  );
+  process.exit(res.status ?? 0);
+}
+
+async function cmdWatch(args) {
+  const rexMode = args.includes("--rex");
+  let rexSession = null;
+  let windowId = null;
+  if (rexMode) {
+    const ctx = resolveRexContext();
+    rexSession = ctx.sessionId;
+    windowId = ctx.windowId;
+  }
+
+  let prevOut = "";
+  let lastTitle = "";
+  let lastStatus = "";
+
+  const cleanup = () => {
+    process.stdout.write("\x1b]7501;state=clear\x1b\\\x1b[?25h");
+    process.exit(0);
+  };
+  process.on("SIGINT", cleanup);
+  process.on("SIGTERM", cleanup);
+  process.stdout.write("\x1b[?25l\x1b[2J\x1b[H");
+
+  while (true) {
+    const landRepos = readLandState();
+    const wait = readWaitState();
+    const out = renderDashboard(landRepos, wait, true);
+
+    if (out !== prevOut) {
+      prevOut = out;
+      const lines = out.split("\n");
+      let buf = "\x1b[?2026h\x1b[H";
+      for (const line of lines) {
+        buf += `${line}\x1b[K\n`;
+      }
+      buf += "\x1b[J\x1b[?2026l";
+      process.stdout.write(buf);
+    }
+
+    const sig = computeRexSignal(landRepos, wait);
+    if (rexSession && windowId && sig.title !== lastTitle) {
+      try {
+        execFileSync(
+          "rex",
+          ["window", "rename", "-s", rexSession, windowId, sig.title],
+          { stdio: "ignore" },
+        );
+        lastTitle = sig.title;
+      } catch {}
+    }
+
+    const statusKey = `${sig.state}:${sig.key}:${sig.msg}`;
+    if (statusKey !== lastStatus) {
+      lastStatus = statusKey;
+      if (sig.state === "clear") {
+        process.stdout.write("\x1b]7501;state=clear\x1b\\");
+      } else {
+        const b64 = Buffer.from(sig.msg.replace(/[\r\n\t]/g, " ")).toString("base64");
+        process.stdout.write(`\x1b]7501;app=q:state=${sig.state}:msg=${b64}\x1b\\`);
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, 2_000));
+  }
+}
+
+const [cmd, ...rest] = process.argv.slice(2);
+switch (cmd) {
+  case undefined:
+  case "status":
+  case "ls":
+    cmdStatus();
+    break;
+  case "watch":
+    await cmdWatch(rest);
+    break;
+  case "ack":
+    cmdAck();
+    break;
+  case "open":
+    cmdOpen(rest[0]);
+    break;
+  case "pane":
+    cmdPane();
+    break;
+  case "-h":
+  case "--help":
+  case "help":
+    usage();
+    break;
+  default:
+    console.error(`Unknown command: ${cmd}`);
+    usage();
+    process.exit(2);
+}
