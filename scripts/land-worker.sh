@@ -270,6 +270,140 @@ verify_radius_live() {
   return 0
 }
 
+enqueue_failure_triage() {
+  [[ "${LANDQ_AUTO_TRIAGE:-1}" == "0" ]] && return 0
+  command -v waitq >/dev/null 2>&1 || return 0
+
+  local repo="$1"
+  local job_id="$2"
+  local status="$3"
+  local pushed_sha="$4"
+  local err_msg="$5"
+  local run_url="$6"
+  local active_file="$7"
+  shift 7
+  local shas=("$@")
+
+  local first_subj short_ref title prompt
+  first_subj="$(jq -r '.subjects[0] // ""' "$active_file" 2>/dev/null || true)"
+  short_ref="${pushed_sha:+${pushed_sha:0:9}}"
+  [[ -z "$short_ref" && "${#shas[@]}" -gt 0 ]] && short_ref="${shas[0]:0:9}"
+
+  case "$status" in
+    deploy_failed)
+      title="deploy failed: ${short_ref:-$job_id}"
+      prompt="landq job ${job_id} failed during deploy.yml (${err_msg}).
+Run URL: ${run_url:-unknown}
+Pushed SHA: ${pushed_sha:-unknown}
+Job log: ${CURRENT_JOB_LOG}
+Subjects: ${first_subj}
+
+Investigate read-only:
+1. Fetch the failed workflow logs via \`gh run view\` (from the Run URL above) and inspect the pushed commit(s) via \`git show\`.
+2. Identify the exact root cause and whether it is a real regression from this commit or an external/flaky CI failure.
+3. Propose the exact minimal fix (or whether \`landq retry\` is sufficient) so I can resume with \`waitq open\` and \`/landfix\`.
+Return verdict \`fail\` with a concise 1-2 sentence root-cause summary."
+      ;;
+    conflict)
+      title="land conflict: ${short_ref:-$job_id}"
+      prompt="landq job ${job_id} hit a cherry-pick conflict (${err_msg}).
+Job log: ${CURRENT_JOB_LOG}
+Subjects: ${first_subj}
+
+Investigate read-only:
+1. Inspect the commit(s) (${shas[*]}) and compare against \`origin/main\` on the conflicting files.
+2. Explain why the conflict happened (which recent commit on \`origin/main\` touched the same lines) and outline the exact resolution steps.
+Return verdict \`fail\` with a concise 1-2 sentence summary."
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+
+  local sha_args=()
+  for s in "${shas[@]}"; do
+    [[ -n "$s" ]] && sha_args+=(--sha "$s")
+  done
+  if [[ -n "$pushed_sha" ]]; then
+    sha_args+=(--sha "$pushed_sha")
+  fi
+
+  if waitq add now "$prompt" --title "$title" --cwd "$repo" --retries 0 "${sha_args[@]}" >> "$CURRENT_JOB_LOG" 2>&1; then
+    waitq tick --detach >> "$CURRENT_JOB_LOG" 2>&1 || true
+    log "Enqueued immediate waitq triage for ${status} (${title})."
+  fi
+}
+
+prune_landed_worktrees() {
+  [[ "${LANDQ_AUTO_PRUNE_WORKTREES:-1}" == "0" ]] && return 0
+  local repo="$1"
+  shift
+  local landed_shas=("$@")
+  [[ "${#landed_shas[@]}" -eq 0 ]] && return 0
+
+  local main_root
+  main_root="$(git -C "$repo" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0, 10); exit}')"
+  [[ -z "$main_root" ]] && return 0
+
+  # Refresh origin/main so git cherry sees the commit we just pushed.
+  git -C "$main_root" fetch origin main >/dev/null 2>&1 || return 0
+
+  # Collect patch-ids and full SHAs of the commits we just landed so we only
+  # auto-prune worktrees that actually held those landed commits (never fresh empty worktrees).
+  local match_ids=""
+  for sha in "${landed_shas[@]}"; do
+    local full pid
+    full="$(git -C "$main_root" rev-parse "$sha" 2>/dev/null || true)"
+    [[ -n "$full" ]] && match_ids+="$full"$'\n'
+    pid="$(git -C "$main_root" show "$sha" 2>/dev/null | git patch-id --stable 2>/dev/null | awk '{print $1}' || true)"
+    [[ -n "$pid" ]] && match_ids+="$pid"$'\n'
+  done
+  [[ -z "$match_ids" ]] && return 0
+
+  while IFS= read -r wt_path; do
+    [[ -z "$wt_path" || ! -d "$wt_path" || "$wt_path" == "$main_root" ]] && continue
+    # Skip dirty worktrees
+    local dirty_count
+    dirty_count="$(git -C "$wt_path" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+    [[ "$dirty_count" -gt 0 ]] && continue
+    # Skip active rebase/merge/cherry-pick
+    local gdir
+    gdir="$(git -C "$wt_path" rev-parse --git-dir 2>/dev/null || true)"
+    [[ -n "$gdir" && "$gdir" != /* ]] && gdir="$wt_path/$gdir"
+    if [[ -n "$gdir" && ( -d "$gdir/rebase-merge" || -d "$gdir/rebase-apply" || -f "$gdir/MERGE_HEAD" || -f "$gdir/CHERRY_PICK_HEAD" || -f "$gdir/REVERT_HEAD" ) ]]; then
+      continue
+    fi
+    # Must have 0 unlanded commits remaining
+    local remaining
+    remaining="$(git -C "$wt_path" cherry origin/main HEAD 2>/dev/null | awk '/^\+ /{print $2}')"
+    [[ -n "$remaining" ]] && continue
+
+    # Verify HEAD (or one of the top 5 commits) matches a commit from this job
+    local matched=0
+    while IFS= read -r csha; do
+      [[ -z "$csha" ]] && continue
+      if printf '%s' "$match_ids" | grep -qxF "$csha"; then
+        matched=1
+        break
+      fi
+      local cpid
+      cpid="$(git -C "$wt_path" show "$csha" 2>/dev/null | git patch-id --stable 2>/dev/null | awk '{print $1}' || true)"
+      if [[ -n "$cpid" ]] && printf '%s' "$match_ids" | grep -qxF "$cpid"; then
+        matched=1
+        break
+      fi
+    done < <(git -C "$wt_path" rev-list -n 5 HEAD 2>/dev/null || true)
+
+    if [[ "$matched" -eq 1 ]]; then
+      if git -C "$main_root" worktree remove "$wt_path" >/dev/null 2>&1; then
+        log "Auto-pruned landed worktree: ${wt_path/#$HOME/~}"
+      fi
+    fi
+  done < <(git -C "$main_root" worktree list --porcelain | awk '/^worktree /{print substr($0, 10)}')
+
+  git -C "$main_root" worktree prune >/dev/null 2>&1 || true
+}
+
 process_job() {
   local job_file="$1"
   local job_name job_id active_file
@@ -329,6 +463,7 @@ process_job() {
       git -C "$TMP_WT" cherry-pick --abort >/dev/null 2>&1 || true
       cleanup_wt
       write_result "$FAILED_DIR" "$job_id" 10 "conflict" "" "" "$LAST_ERROR" "$active_file"
+      enqueue_failure_triage "$repo" "$job_id" "conflict" "" "$LAST_ERROR" "" "$active_file" "${shas[@]}" || true
       mv "$active_file" "$FAILED_DIR/$job_name"
       update_rex_land_label "land-FAILED" "error" "Cherry-pick conflict: $subj"
       return 10
@@ -358,6 +493,7 @@ process_job() {
     local first_subj
     first_subj="$(jq -r '.subjects[0] // ""' "$active_file")"
     write_result "$FAILED_DIR" "$job_id" "$rc" "deploy_failed" "$new_sha" "" "$LAST_ERROR" "$active_file"
+    enqueue_failure_triage "$repo" "$job_id" "deploy_failed" "$new_sha" "$LAST_ERROR" "$LAST_RUN_URL" "$active_file" "${shas[@]}" || true
     mv "$active_file" "$FAILED_DIR/$job_name"
     update_rex_land_label "land-FAILED" "error" "Deploy failed: ${first_subj:-${new_sha:0:9}}"
     return "$rc"
@@ -371,6 +507,7 @@ process_job() {
   first_subj="$(jq -r '.subjects[0] // ""' "$active_file")"
   write_result "$DONE_DIR" "$job_id" 0 "live" "$new_sha" "$DEPLOYED_SHA" "Landed and verified live" "$active_file"
   mv "$active_file" "$DONE_DIR/$job_name"
+  prune_landed_worktrees "$repo" "${shas[@]}" || true
   update_rex_land_label "land" "clear"
   log "=== Job $job_id complete (exit 0) ==="
   return 0
