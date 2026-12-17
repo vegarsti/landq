@@ -1,0 +1,484 @@
+#!/usr/bin/env node
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  enqueueJob,
+  ensureQueueDirs,
+  findJob,
+  listAllJobs,
+  listBucket,
+  queueRoot,
+  removeJob,
+  resolveRepoRoot,
+  spawnWorkerDetached,
+  workerPid,
+} from "../lib/queue.mjs";
+import { formatRelativeTime, parseWhen } from "../lib/time.mjs";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const WORKER_SCRIPT = resolve(__dirname, "..", "scripts", "wait-worker.mjs");
+const PLIST_LABEL = "com.vegard.waitq";
+const PLIST_PATH = join(homedir(), "Library", "LaunchAgents", `${PLIST_LABEL}.plist`);
+
+const root = queueRoot();
+ensureQueueDirs(root);
+
+function usage() {
+  console.log(`waitq — local delayed verification queue (paired with landq & pi)
+
+Usage:
+  waitq                                    Status summary for current repo (use --all for all repos)
+  waitq add <when> <prompt...> [options]   Schedule a delayed verification check
+      --title <text>                       Short display title
+      --sha <sha>                          Related commit SHA (repeatable)
+      --cwd <dir>                          Working directory / repo for this check
+      --model <pattern>                    Override pi model for this check
+      --retries <n>                        Max RETRY_LATER attempts (default: 3)
+      --no-rex                             Skip opening a Rex tab on failure
+  waitq ls [--all] [--json]                List scheduled, active, and recent checks
+  waitq show <id>                          Show job details, verdict, and full output
+  waitq run <id>                           Run a check immediately (bypass due time)
+  waitq open <id>                          Resume the verification pi session interactively
+  waitq log [-f] [id]                      Show or follow worker or job log
+  waitq rm <id|--all>                      Remove scheduled/finished check(s)
+  waitq tick                               Run all currently due checks now
+  waitq watch [--rex]                      Live dashboard (with Rex OSC 7501 status)
+  waitq ack                                Acknowledge failures (clears Rex error state)
+  waitq daemon install|uninstall|status    Manage macOS launchd 60s background ticker
+
+Time formats for <when>:
+  +30m, +6h, +2d, 10:30Z, "tomorrow 10:30Z", 2026-12-15T10:30Z`);
+}
+
+function filterByRepo(entries, all) {
+  if (all) return entries;
+  const repo = resolveRepoRoot(process.cwd());
+  return entries.filter((e) => e.job.repo === repo);
+}
+
+function cmdAdd(args) {
+  const positional = [];
+  let title = null;
+  const shas = [];
+  let cwd = process.cwd();
+  let model = null;
+  let maxRetries = 3;
+  let notifyRex = true;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--title") title = args[++i];
+    else if (a === "--sha") shas.push(args[++i]);
+    else if (a === "--cwd") cwd = resolve(args[++i]);
+    else if (a === "--model") model = args[++i];
+    else if (a === "--retries") maxRetries = Number(args[++i]);
+    else if (a === "--no-rex") notifyRex = false;
+    else if (a === "-h" || a === "--help") {
+      usage();
+      return;
+    } else {
+      positional.push(a);
+    }
+  }
+
+  if (positional.length < 2) {
+    console.error("Usage: waitq add <when> <prompt...>");
+    process.exit(2);
+  }
+
+  let whenStr = positional[0];
+  let promptStart = 1;
+  if (whenStr.toLowerCase() === "tomorrow" && positional.length >= 3) {
+    whenStr = `${positional[0]} ${positional[1]}`;
+    promptStart = 2;
+  }
+
+  const dueAt = parseWhen(whenStr);
+  const prompt = positional.slice(promptStart).join(" ");
+  const job = enqueueJob({ dueAt, prompt, title, cwd, shas, model, maxRetries, notifyRex }, root);
+
+  console.log(`Queued ${job.id}`);
+  console.log(`  title:  ${job.title}`);
+  console.log(`  due:    ${job.dueAt} (${formatRelativeTime(job.dueAt)})`);
+  console.log(`  repo:   ${job.repo}`);
+  if (job.shas.length) console.log(`  shas:   ${job.shas.join(", ")}`);
+}
+
+function formatRow(entry) {
+  const { bucket, job, result } = entry;
+  const when =
+    bucket === "scheduled"
+      ? `${job.dueAt.slice(0, 16).replace("T", " ")}Z (${formatRelativeTime(job.dueAt)})`
+      : result?.finishedAt
+        ? `${result.finishedAt.slice(0, 16).replace("T", " ")}Z`
+        : job.dueAt.slice(0, 16).replace("T", " ") + "Z";
+  const status =
+    bucket === "done"
+      ? "PASS"
+      : bucket === "failed"
+        ? "FAIL"
+        : bucket === "active"
+          ? "RUNNING"
+          : "WAIT";
+  const detail = result?.summary ? ` — ${result.summary.slice(0, 80)}` : "";
+  return [
+    status.padEnd(7),
+    job.id.padEnd(23),
+    basename(job.repo).padEnd(14),
+    when.padEnd(32),
+    `${job.title}${detail}`,
+  ].join("  ");
+}
+
+function cmdLs(args) {
+  const all = args.includes("--all") || args.includes("-a");
+  const asJson = args.includes("--json");
+  const entries = filterByRepo(listAllJobs(root), all);
+
+  if (asJson) {
+    console.log(JSON.stringify(entries, null, 2));
+    return;
+  }
+
+  const pid = workerPid(root);
+  const daemonLoaded = isDaemonLoaded();
+  console.log(
+    `waitq (${all ? "all repos" : basename(resolveRepoRoot())}) · worker: ${pid ? `running (pid ${pid})` : "idle"} · launchd: ${daemonLoaded ? "installed" : "not installed"}`,
+  );
+  if (!entries.length) {
+    console.log("  (no checks queued)");
+    return;
+  }
+  console.log("");
+  for (const bucket of ["active", "scheduled", "failed", "done"]) {
+    const group = entries.filter((e) => e.bucket === bucket);
+    if (!group.length) continue;
+    const shown = bucket === "done" || bucket === "failed" ? group.slice(-8).reverse() : group;
+    for (const entry of shown) {
+      console.log(formatRow(entry));
+    }
+  }
+}
+
+function cmdShow(id) {
+  if (!id) {
+    console.error("Usage: waitq show <id>");
+    process.exit(2);
+  }
+  const found = findJob(id, root);
+  if (!found) {
+    console.error(`Job not found: ${id}`);
+    process.exit(1);
+  }
+  const { bucket, job, result } = found;
+  console.log(`ID:       ${job.id}`);
+  console.log(`Status:   ${bucket}${result ? ` (${result.verdict.toUpperCase()})` : ""}`);
+  console.log(`Title:    ${job.title}`);
+  console.log(`Repo:     ${job.repo}`);
+  console.log(`Due:      ${job.dueAt} (${formatRelativeTime(job.dueAt)})`);
+  if (job.shas.length) console.log(`SHAs:     ${job.shas.join(", ")}`);
+  console.log(`Session:  ${job.verifySessionId}`);
+  console.log(`\nPrompt:\n${job.prompt}`);
+  if (result) {
+    console.log(`\nVerdict:  ${result.verdict.toUpperCase()} — ${result.summary}`);
+  }
+  const outputPath = join(root, bucket, `${job.id}.output.md`);
+  if (existsSync(outputPath)) {
+    console.log(`\n--- Output ---\n${readFileSync(outputPath, "utf8").trim()}`);
+  }
+}
+
+function cmdRun(id) {
+  if (!id) {
+    console.error("Usage: waitq run <id>");
+    process.exit(2);
+  }
+  const found = findJob(id, root);
+  if (!found) {
+    console.error(`Job not found: ${id}`);
+    process.exit(1);
+  }
+  console.log(`Running ${found.job.id} (${found.job.title})...`);
+  const res = spawnSync(process.execPath, [WORKER_SCRIPT, "--job", found.job.id], {
+    stdio: "inherit",
+  });
+  process.exit(res.status ?? 0);
+}
+
+function cmdOpen(id) {
+  if (!id) {
+    console.error("Usage: waitq open <id>");
+    process.exit(2);
+  }
+  const found = findJob(id, root);
+  if (!found) {
+    console.error(`Job not found: ${id}`);
+    process.exit(1);
+  }
+  const piBin = process.env.WAITQ_PI_BIN || join(homedir(), ".local", "bin", "pi");
+  const res = spawnSync(piBin, ["--session-id", found.job.verifySessionId], {
+    cwd: found.job.cwd,
+    stdio: "inherit",
+  });
+  process.exit(res.status ?? 0);
+}
+
+function cmdLog(args) {
+  const follow = args.includes("-f");
+  const id = args.find((a) => !a.startsWith("-"));
+  let logPath = join(root, "worker.log");
+  if (id) {
+    const found = findJob(id, root);
+    if (!found) {
+      console.error(`Job not found: ${id}`);
+      process.exit(1);
+    }
+    logPath = join(root, "logs", `${found.job.id}.log`);
+  }
+  if (!existsSync(logPath)) {
+    console.log(`(no log yet at ${logPath})`);
+    return;
+  }
+  if (follow) {
+    const child = spawn("tail", ["-n", "80", "-f", logPath], { stdio: "inherit" });
+    child.on("exit", (code) => process.exit(code ?? 0));
+    return;
+  }
+  process.stdout.write(readFileSync(logPath, "utf8"));
+}
+
+function cmdRm(args) {
+  if (args.includes("--all")) {
+    const repo = resolveRepoRoot();
+    let count = 0;
+    for (const entry of listBucket("scheduled", root)) {
+      if (entry.job.repo === repo) {
+        removeJob(entry.job.id, root);
+        count++;
+      }
+    }
+    console.log(`Removed ${count} scheduled check(s).`);
+    return;
+  }
+  const id = args[0];
+  if (!id) {
+    console.error("Usage: waitq rm <id|--all>");
+    process.exit(2);
+  }
+  const removed = removeJob(id, root);
+  if (!removed) {
+    console.error(`Job not found: ${id}`);
+    process.exit(1);
+  }
+  console.log(`Removed ${removed.job.id} (${removed.bucket})`);
+}
+
+function cmdTick(args) {
+  if (args.includes("--detached")) {
+    const pid = spawnWorkerDetached(WORKER_SCRIPT);
+    console.log(`Spawned waitq worker (pid ${pid})`);
+    return;
+  }
+  const res = spawnSync(process.execPath, [WORKER_SCRIPT], { stdio: "inherit" });
+  process.exit(res.status ?? 0);
+}
+
+function cmdAck() {
+  writeFileSync(join(root, "acked_at"), `${Math.floor(Date.now() / 1000)}\n`, "utf8");
+  console.log("acked");
+}
+
+function isDaemonLoaded() {
+  try {
+    const out = execFileSync("launchctl", ["list"], { encoding: "utf8" });
+    return out.includes(PLIST_LABEL);
+  } catch {
+    return false;
+  }
+}
+
+function cmdDaemon(sub) {
+  if (sub === "install") {
+    mkdirSync(dirname(PLIST_PATH), { recursive: true });
+    const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${PLIST_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${process.execPath}</string>
+    <string>${WORKER_SCRIPT}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${join(homedir(), ".local", "bin")}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>60</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${join(root, "launchd.out.log")}</string>
+  <key>StandardErrorPath</key>
+  <string>${join(root, "launchd.err.log")}</string>
+</dict>
+</plist>
+`;
+    writeFileSync(PLIST_PATH, plist, "utf8");
+    spawnSync("launchctl", ["unload", PLIST_PATH], { stdio: "ignore" });
+    const res = spawnSync("launchctl", ["load", "-w", PLIST_PATH], { stdio: "inherit" });
+    if (res.status !== 0) process.exit(res.status ?? 1);
+    console.log(`Installed and loaded ${PLIST_PATH} (runs every 60s)`);
+    return;
+  }
+  if (sub === "uninstall") {
+    spawnSync("launchctl", ["unload", "-w", PLIST_PATH], { stdio: "ignore" });
+    if (existsSync(PLIST_PATH)) unlinkSync(PLIST_PATH);
+    console.log(`Uninstalled ${PLIST_LABEL}`);
+    return;
+  }
+  console.log(`launchd (${PLIST_LABEL}): ${isDaemonLoaded() ? "loaded" : "not loaded"}`);
+  console.log(`plist: ${PLIST_PATH}`);
+}
+
+async function cmdWatch(args) {
+  const rexMode = args.includes("--rex");
+  let windowId = null;
+  if (rexMode && process.env.REX_SESSION && process.env.REX_BLOCK) {
+    try {
+      const info = JSON.parse(
+        execFileSync(
+          "rex",
+          ["block", "inspect", "-s", process.env.REX_SESSION, process.env.REX_BLOCK, "--json"],
+          { encoding: "utf8" },
+        ),
+      );
+      windowId = info?.block?.window_id || null;
+    } catch {
+      windowId = null;
+    }
+  }
+
+  let lastTitle = "";
+  let lastStatus = "";
+  const cleanup = () => {
+    process.stdout.write("\x1b]7501;state=clear\x1b\\\x1b[?25h");
+    process.exit(0);
+  };
+  process.on("SIGINT", cleanup);
+  process.on("SIGTERM", cleanup);
+  process.stdout.write("\x1b[?25l");
+
+  while (true) {
+    const active = listBucket("active", root);
+    const scheduled = listBucket("scheduled", root);
+    const failed = listBucket("failed", root);
+    const done = listBucket("done", root);
+    const ackedPath = join(root, "acked_at");
+    const ackedAt = existsSync(ackedPath) ? Number(readFileSync(ackedPath, "utf8").trim()) * 1000 : 0;
+    const unackedFail = [...failed]
+      .reverse()
+      .find((e) => Date.parse(e.result?.finishedAt || e.job.dueAt) > ackedAt);
+
+    let state = "clear";
+    let msg = "";
+    let title = `waitq · ${scheduled.length} queued`;
+    if (active.length) {
+      state = "working";
+      msg = `Checking ${active[0].job.title}`;
+      title = `waitq · checking`;
+    } else if (unackedFail) {
+      state = "error";
+      msg = `FAIL: ${unackedFail.job.title}`;
+      title = `waitq · failed`;
+    }
+
+    if (windowId && title !== lastTitle) {
+      try {
+        execFileSync("rex", ["window", "rename", "-s", process.env.REX_SESSION, windowId, title], {
+          stdio: "ignore",
+        });
+        lastTitle = title;
+      } catch {}
+    }
+
+    const statusKey = `${state}:${msg}`;
+    if (statusKey !== lastStatus) {
+      lastStatus = statusKey;
+      if (state === "clear") {
+        process.stdout.write("\x1b]7501;state=clear\x1b\\");
+      } else {
+        const b64 = Buffer.from(msg.replace(/[\r\n\t]/g, " ")).toString("base64");
+        process.stdout.write(`\x1b]7501;app=waitq:state=${state}:msg=${b64}\x1b\\`);
+      }
+    }
+
+    const lines = [
+      `waitq dashboard · ${new Date().toISOString().slice(0, 19).replace("T", " ")}Z`,
+      `active: ${active.length}  scheduled: ${scheduled.length}  failed: ${failed.length}  passed: ${done.length}`,
+      "",
+      ...active.map(formatRow),
+      ...scheduled.map(formatRow),
+      ...failed.slice(-5).reverse().map(formatRow),
+      ...done.slice(-5).reverse().map(formatRow),
+    ];
+    process.stdout.write(`\x1b[2J\x1b[H${lines.join("\n")}\n`);
+    await new Promise((r) => setTimeout(r, 2_000));
+  }
+}
+
+const [cmd, ...rest] = process.argv.slice(2);
+switch (cmd) {
+  case undefined:
+  case "ls":
+  case "status":
+    cmdLs(cmd === undefined ? [] : rest);
+    break;
+  case "add":
+    cmdAdd(rest);
+    break;
+  case "show":
+    cmdShow(rest[0]);
+    break;
+  case "run":
+    cmdRun(rest[0]);
+    break;
+  case "open":
+    cmdOpen(rest[0]);
+    break;
+  case "log":
+  case "logs":
+    cmdLog(rest);
+    break;
+  case "rm":
+    cmdRm(rest);
+    break;
+  case "tick":
+    cmdTick(rest);
+    break;
+  case "ack":
+    cmdAck();
+    break;
+  case "daemon":
+    cmdDaemon(rest[0] || "status");
+    break;
+  case "watch":
+    await cmdWatch(rest);
+    break;
+  case "-h":
+  case "--help":
+  case "help":
+    usage();
+    break;
+  default:
+    console.error(`Unknown command: ${cmd}`);
+    usage();
+    process.exit(2);
+}
