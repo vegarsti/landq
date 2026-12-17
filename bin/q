@@ -208,8 +208,8 @@ function computeRexSignal(landRepos, wait) {
   const activeWait = wait.active[0] || null;
   const failedWait = wait.unackedFails[0] || null;
 
-  let state = "clear";
-  let msg = "";
+  let state = "done";
+  let msg = "All clear";
   let title = "q · ✓ idle";
   let key = "";
   let busy = false;
@@ -218,24 +218,16 @@ function computeRexSignal(landRepos, wait) {
     busy = true;
     const sha = (activeLand.active[0].shas?.[0] || "").slice(0, 7);
     title = `q · land ${sha} + wait`;
-    state = "working";
-    msg = `Landing ${sha} & checking ${activeWait.job.title}`;
   } else if (activeLand) {
     busy = true;
     const sha = (activeLand.active[0].shas?.[0] || "").slice(0, 7);
     title = `q · land ${sha}${totalPendingLand ? ` +${totalPendingLand}` : ""}`;
-    state = "working";
-    msg = `Landing ${activeLand.active[0].subjects?.[0] || sha}`;
   } else if (activeWait) {
     busy = true;
     title = `q · wait checking`;
-    state = "working";
-    msg = `Checking ${activeWait.job.title}`;
   } else if (pausedLand) {
     busy = true;
     title = `q · paused (${pausedLand.pending.length})`;
-    state = "blocked";
-    msg = `landq paused (${pausedLand.repoName}): ${pausedLand.pending.length} pending`;
   } else if (wait.scheduled.length > 0) {
     title = `q · ${wait.scheduled.length} wait`;
   }
